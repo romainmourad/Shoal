@@ -34,7 +34,9 @@ const WORKSPACE = path.join(HOME, "Shoal");
 const SHELL = WIN ? (whereSync("pwsh.exe") || "powershell.exe") : process.env.SHELL && fs.existsSync(process.env.SHELL) ? process.env.SHELL : "/bin/zsh";
 function whereSync(exe) {
   if (!WIN) return "";
-  for (const dir of String(process.env.PATH || "").split(";")) { const p = path.join(dir, exe); try { if (dir && fs.existsSync(p)) return p; } catch {} }
+  // lstat as well: in Electron, existsSync is false for Microsoft Store app aliases (WindowsApps\python.exe…)
+  // because following the link fails with EACCES, yet they run fine
+  for (const dir of String(process.env.PATH || "").split(";")) { const p = path.join(dir, exe); try { if (dir && (fs.existsSync(p) || fs.lstatSync(p))) return p; } catch {} }
   return "";
 }
 fs.mkdirSync(UPLOADS, { recursive: true, mode: 0o700 });
