@@ -120,13 +120,17 @@ curl -fsSL https://raw.githubusercontent.com/romainmourad/Shoal/main/install.sh 
 
 It quits Shoal, replaces it with the latest version and opens it again. Open conversations are resumed; your history, tasks and settings (in `~/Library/Application Support/Shoal`) are kept.
 
-When a release brings important fixes, Shoal shows a banner with an **Update** button: it explains what will happen, then opens Terminal with this command once you confirm. Minor releases don't show the banner. Closed it, or want a minor release? **Settings → General → Version** always shows whether a newer version exists, with the same **Update** button (or **Check** to look again). On Windows, download the new zip from the [Releases](https://github.com/romainmourad/Shoal/releases) page and replace the folder.
+When a release brings important fixes, Shoal shows a banner with an **Update** button: it explains what will happen, then opens Terminal with this command once you confirm. Minor releases don't show the banner. Closed it, or want a minor release? **Settings → General → Version** always shows whether a newer version exists, with the same **Update** button (or **Check** to look again). On Windows, run the PowerShell command below to update.
 
 ### Windows (experimental)
 
-1. Download `Shoal-<version>-win-x64.zip` from the [Releases](https://github.com/romainmourad/Shoal/releases) page, unzip it anywhere (e.g. `C:\Users\you\Apps\Shoal`) and run **Shoal.exe**.
+1. Install or update with one command in PowerShell (it quits Shoal if it is running, replaces the app, keeps your conversations and settings, and opens it again):
+   ```powershell
+   irm https://raw.githubusercontent.com/romainmourad/Shoal/main/install.ps1 | iex
+   ```
+   Or download `Shoal-<version>-win-x64.zip` from the [Releases](https://github.com/romainmourad/Shoal/releases) page, unzip it anywhere (e.g. `C:\Users\you\Apps\Shoal`) and run **Shoal.exe**.
 2. The app is not code-signed, so Windows SmartScreen may warn on first launch: click **More info → Run anyway**.
-3. Conversations run in PowerShell. Shortcuts use **Ctrl** instead of ⌘ (Ctrl+Shift+K new conversation, Ctrl+1…9, Ctrl+Shift+J, Ctrl+Shift+, settings). Ctrl+C copies when text is selected.
+3. Conversations run in PowerShell. Shortcuts use **Ctrl** instead of ⌘ (Ctrl+Shift+K new conversation, Ctrl+1…9, Ctrl+Shift+J, Ctrl+Shift+, settings). Ctrl+V pastes, Ctrl+C copies when text is selected, Ctrl+Shift+C always copies.
 
 The Windows version is built and smoke-tested automatically on a Windows machine by GitHub Actions, but it has had little real-world use yet: please [open an issue](https://github.com/romainmourad/Shoal/issues) if something doesn't work.
 
