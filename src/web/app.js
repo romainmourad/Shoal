@@ -155,6 +155,11 @@ function ensureTerm(id) {
     if (isShortcut(e) && /^[1-9jk,]$/i.test(e.key)) return false; // handled by the global shortcut
     // Windows / Linux: Ctrl+C copies when text is selected (otherwise it interrupts, as in any terminal)
     if (!IS_MAC && e.ctrlKey && !e.shiftKey && e.key.toLowerCase() === "c" && term.hasSelection()) { navigator.clipboard.writeText(term.getSelection()); term.clearSelection(); return false; }
+    // Windows / Linux: Ctrl+Shift+C copies the selection, as in Windows Terminal
+    if (!IS_MAC && e.ctrlKey && e.shiftKey && !e.altKey && e.key.toLowerCase() === "c") { if (term.hasSelection()) navigator.clipboard.writeText(term.getSelection()); return false; }
+    // Windows / Linux: Ctrl+V and Ctrl+Shift+V paste. Otherwise xterm sends ^V to the terminal and cancels the key,
+    // so the browser never fires its paste event (text and images alike)
+    if (!IS_MAC && e.ctrlKey && !e.altKey && e.key.toLowerCase() === "v") return false;
     return true;
   });
   const t = { term, fit, el, pend: [], pendLen: 0, reset: false, stale: false };
@@ -535,11 +540,13 @@ function renderSetup() {
   const missing = envInfo?.checked ? [!envInfo.claude && "claude", !envInfo.python && "python"].filter(Boolean) : [];
   el.hidden = !missing.length;
   if (!missing.length) return;
+  const installClaude = IS_MAC ? "curl -fsSL https://claude.ai/install.sh | bash" : "irm https://claude.ai/install.ps1 | iex";
+  const installPy = IS_MAC ? "<code>xcode-select --install</code>" : "<code>winget install Python.Python.3.13</code>";
   const items = missing.map((k) => k === "claude"
-    ? L(`<b>Claude Code</b> was not found. Install it, then sign in once in a terminal: <code>curl -fsSL https://claude.ai/install.sh | bash</code> then <code>claude</code>`,
-        `<b>Claude Code</b> est introuvable. Installe-le puis connecte-toi une fois dans un terminal : <code>curl -fsSL https://claude.ai/install.sh | bash</code> puis <code>claude</code>`)
-    : L(`<b>Python 3</b> was not found: conversations work, but Shoal cannot follow their status. Install it from <code>python.org</code> or with <code>xcode-select --install</code>.`,
-        `<b>Python 3</b> est introuvable : les conversations fonctionnent, mais Shoal ne peut pas suivre leur état. Installe-le depuis <code>python.org</code> ou avec <code>xcode-select --install</code>.`));
+    ? L(`<b>Claude Code</b> was not found. Install it, then sign in once in a terminal: <code>${installClaude}</code> then <code>claude</code>`,
+        `<b>Claude Code</b> est introuvable. Installe-le puis connecte-toi une fois dans un terminal : <code>${installClaude}</code> puis <code>claude</code>`)
+    : L(`<b>Python 3</b> was not found: conversations work, but Shoal cannot follow their status. Install it from <code>python.org</code> or with ${installPy}.`,
+        `<b>Python 3</b> est introuvable : les conversations fonctionnent, mais Shoal ne peut pas suivre leur état. Installe-le depuis <code>python.org</code> ou avec ${installPy}.`));
   setHTML(el, `<div class="setup-body"><b class="setup-title">${L("Almost ready", "Presque prêt")}</b>${items.map((x) => `<p>${x}</p>`).join("")}</div>
     <button class="btn btn-ghost btn-sm" data-act="recheck">${L("Check again", "Vérifier à nouveau")}</button>`);
 }
