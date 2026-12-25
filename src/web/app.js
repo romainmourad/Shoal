@@ -34,9 +34,17 @@ let LANG = (() => { try { return localStorage.getItem("shoal.lang") || "en"; } c
 const L = (en, fr) => (LANG === "fr" ? fr : en);
 const LOC = () => (LANG === "fr" ? "fr-FR" : "en-US");
 
+// AI provider: Claude Code or Codex. A conversation keeps the one it was started with; the setting applies to new ones.
+const AI_NAME = { claude: "Claude", codex: "Codex" }, CLI_NAME = { claude: "Claude Code", codex: "Codex" };
+const provider = () => (settings.provider === "codex" ? "codex" : "claude");
+const shownProvider = () => sessions.find((s) => s.id === active)?.provider || provider(); // limits follow the displayed conversation
+const AI = () => AI_NAME[provider()], CLI = () => CLI_NAME[provider()];
+const LIGHT = () => envInfo?.light?.[provider()] || L("A small model", "Un petit modèle");
+const otherAI = (p) => (p && p !== provider() ? `<span class="ai-chip">${AI_NAME[p] || ""}</span>` : ""); // only shown when it differs from the setting
+
 let daily = null, weeks = null, weekIdx = 0, showAllTasks = false, judging = 0;
 const TOP_N = 5;
-let ws, sessions = [], usage = null, week = null, recents = [], history = [];
+let ws, sessions = [], usage = null, usageAll = {}, dailyAll = {}, week = null, recents = [], history = [];
 let settings = {}, autoDailyTarget = 20, homeDir = "", envInfo = null, appVersion = "", updateInfo = null;
 const IS_APP = /Electron/.test(navigator.userAgent) || new URLSearchParams(location.search).has("app");
 if (IS_APP) document.documentElement.classList.add("is-app");
@@ -57,15 +65,15 @@ function onMessage(m) {
   if (m.t === "state") {
     // the server only sends the parts that changed
     if ("sessions" in m) sessions = m.sessions;
-    if ("usage" in m) usage = m.usage;
-    if ("daily" in m) daily = m.daily || null;
+    if ("usage" in m) usageAll = m.usage || {};
+    if ("daily" in m) dailyAll = m.daily || {};
     if ("weeks" in m) weeks = m.weeks || null;
     if ("judging" in m) judging = m.judging || 0;
     if ("recents" in m) recents = m.recents || [];
     if ("history" in m) history = m.history || [];
     if ("autoDaily" in m) autoDailyTarget = m.autoDaily;
     if ("home" in m) homeDir = m.home;
-    if ("env" in m) envInfo = m.env;
+    if ("env" in m) { envInfo = m.env; if (!$("#setBack").hidden) renderSettings(); }
     if ("version" in m) appVersion = m.version;
     if ("update" in m) { updateInfo = m.update || null; updateChecking = false; if (!$("#setBack").hidden) renderSettings(); }
     if ("settings" in m) { settings = m.settings || {}; applySettings(); maybeStartTour(); }
@@ -237,7 +245,7 @@ const TOOL_LBL = () => LANG === "fr"
   : { Bash: "Command", Edit: "Edit", MultiEdit: "Edit", Write: "Create / write", Read: "Read", WebFetch: "Open page", WebSearch: "Search", NotebookEdit: "Edit notebook" };
 function permText(s) {
   const p = s.permission || {};
-  if (!p.tool && !p.detail) return p.message || L("Claude is asking for permission", "Claude demande une autorisation");
+  if (!p.tool && !p.detail) return p.message || L(`${AI_NAME[s.provider] || "Claude"} is asking for permission`, `${AI_NAME[s.provider] || "Claude"} demande une autorisation`);
   const what = TOOL_LBL()[p.tool] || (p.tool || "").replace(/^mcp__[^_]+__/, "").replace(/__/g, " · ");
   return `${what}${p.detail ? " : " + short(p.detail) : ""}`;
 }
@@ -350,7 +358,7 @@ function render() {
       <div class="tile">${esc(s.emoji || "💬")}<span class="badge"></span></div>
       <div class="c-body">
         <div class="c-top"><span class="c-title ${s.named ? "" : "unnamed"}">${esc(s.title || L("New conversation", "Nouvelle conversation"))}</span><span class="c-meta"><span class="c-time">${ago(s.lastActivity)}</span></span></div>
-        <div class="c-row2"><div class="c-sub">${subLine(s)}</div><span class="c-meta">${tagPill(s.tag)}</span></div>
+        <div class="c-row2"><div class="c-sub">${subLine(s)}</div><span class="c-meta">${otherAI(s.provider)}${tagPill(s.tag)}</span></div>
         ${isPerm(s) ? `<div class="c-perm mono" title="${esc(permText(s))}">${esc(permText(s))}</div>
           <div class="c-actions"><button class="btn btn-ghost btn-xs" data-act="deny">${L("Deny", "Refuser")}</button><button class="btn btn-primary btn-xs" data-act="allow">${L("Allow", "Autoriser")}</button></div>`
         : s.note && s.state !== "working" ? `<div class="c-note" title="${esc(s.note)}">${esc(s.note)}</div>` : ""}
@@ -534,17 +542,24 @@ $("#setBody").addEventListener("drop", (e) => {
 });
 $("#setBody").addEventListener("dragend", () => { dragId = null; });
 
-// ---------------------------------------------------------------- setup check (Claude Code + Python)
+// ---------------------------------------------------------------- setup check (Claude Code or Codex + Python)
 function renderSetup() {
   const el = $("#setup");
-  const missing = envInfo?.checked ? [!envInfo.claude && "claude", !envInfo.python && "python"].filter(Boolean) : [];
+  const missing = envInfo?.checked ? [!envInfo[provider()] && provider(), provider() === "codex" && envInfo.codexReady && envInfo.python && !envInfo.codexHooks && "codexOld", !envInfo.python && "python"].filter(Boolean) : [];
   el.hidden = !missing.length;
   if (!missing.length) return;
   const installClaude = IS_MAC ? "curl -fsSL https://claude.ai/install.sh | bash" : "irm https://claude.ai/install.ps1 | iex";
+  const installCodex = "npm install -g @openai/codex@latest";
   const installPy = IS_MAC ? "<code>xcode-select --install</code>" : "<code>winget install Python.Python.3.13</code>";
   const items = missing.map((k) => k === "claude"
     ? L(`<b>Claude Code</b> was not found. Install it, then sign in once in a terminal: <code>${installClaude}</code> then <code>claude</code>`,
         `<b>Claude Code</b> est introuvable. Installe-le puis connecte-toi une fois dans un terminal : <code>${installClaude}</code> puis <code>claude</code>`)
+    : k === "codex"
+    ? L(`<b>Codex</b> was not found. Install it (this needs Node.js): <code>${installCodex}</code>. Then open a new conversation: Codex asks you to sign in with ChatGPT.`,
+        `<b>Codex</b> est introuvable. Installe-le (Node.js est nécessaire) : <code>${installCodex}</code>. Ouvre ensuite une nouvelle conversation : Codex te propose de te connecter avec ChatGPT.`)
+    : k === "codexOld"
+    ? L(`Conversations work, but Shoal could not connect to this version of <b>Codex</b> to follow their status. Update it: <code>${installCodex}</code>`,
+        `Les conversations fonctionnent, mais Shoal n'a pas pu se brancher à cette version de <b>Codex</b> pour suivre leur état. Mets-la à jour : <code>${installCodex}</code>`)
     : L(`<b>Python 3</b> was not found: conversations work, but Shoal cannot follow their status. Install it from <code>python.org</code> or with ${installPy}.`,
         `<b>Python 3</b> est introuvable : les conversations fonctionnent, mais Shoal ne peut pas suivre leur état. Installe-le depuis <code>python.org</code> ou avec ${installPy}.`));
   setHTML(el, `<div class="setup-body"><b class="setup-title">${L("Almost ready", "Presque prêt")}</b>${items.map((x) => `<p>${x}</p>`).join("")}</div>
@@ -625,7 +640,7 @@ function renderHistory() {
     const sub = h.open ? `<span class="h-open">● ${L("Open", "Ouverte")}</span>` : `${time} · ${h.prompts} ${L("exchange", "échange")}${h.prompts > 1 ? "s" : ""} · ${esc(short(h.cwd))}`;
     html += `<div class="h-item" data-sid="${esc(h.sid)}" title="${h.open ? L("Go to conversation", "Aller à la conversation") : L("Resume conversation", "Reprendre la conversation")}">
       <div class="tile">${esc(h.emoji || "💬")}</div>
-      <div class="h-body"><div class="h-title">${esc(h.title)}</div><div class="h-sub">${tagPill(h.tag)}${sub}</div></div>
+      <div class="h-body"><div class="h-title">${esc(h.title)}</div><div class="h-sub">${otherAI(h.provider)}${tagPill(h.tag)}${sub}</div></div>
       <span class="h-go">${h.open ? L("Go", "Aller") : L("Resume", "Reprendre")}</span>
       <button class="h-tagbtn" data-act="tag" title="${L("Tag", "Tag")}" aria-label="${L("Tag", "Tag")}">${TAG_ICON}</button>
       <button class="h-x" data-act="forget" title="${L("Remove from history", "Retirer de l'historique")}" aria-label="${L("Remove", "Retirer")}">
@@ -663,9 +678,12 @@ function until(ts) {
 
 function renderUsage() {
   $("#usageCard").hidden = settings.showLimit === false; // plan without a weekly limit: card hidden
+  const p = shownProvider();
+  usage = usageAll[p] || null; daily = dailyAll[p] || null;
+  $("#usageCard").title = L(`${CLI_NAME[p]} limits`, `Limites de ${CLI_NAME[p]}`);
   const w = usage?.seven_day;
   render5h();
-  if (!w) { $("#uPct").textContent = "—"; $("#uReset").textContent = L("waiting…", "en attente…"); return; }
+  if (!w) { $("#uPct").textContent = "—"; $("#uReset").textContent = L("waiting…", "en attente…"); $("#uBar").style.width = "0"; $("#uMark").hidden = true; $("#u5h").textContent = ""; setHTML($("#uToday"), ""); return; }
   const pct = Math.round(w.used_percentage);
   $("#uPct").textContent = pct + " %";
   const r = w.resets_at ? new Date(w.resets_at * 1000) : null;
@@ -706,7 +724,7 @@ setInterval(() => { if (usage) render5h(); }, 60e3); // the countdown moves even
 // a single alert per day when today's target is exceeded ("Notify…" setting)
 function warnOverOnce(t, target) {
   if (settings.overNotify === false || settings.showLimit === false) return;
-  const k = "shoal.over." + new Date().toDateString();
+  const k = `shoal.over.${shownProvider() === "codex" ? "codex." : ""}` + new Date().toDateString();
   try { if (localStorage.getItem(k)) return; localStorage.setItem(k, "1"); } catch { return; }
   const body = L(`${t} % of your weekly limit used today, ${target} % recommended`, `${t} % de ta limite hebdo utilisés aujourd'hui, pour ${target} % recommandés`);
   if (settings.sound !== false) chime("waiting");
@@ -747,7 +765,7 @@ function renderWeek() {
   document.querySelector(".ps-lbl").textContent = week.current === false ? `${L("saved", "économisées")} · ${weekLabel(week)}` : L("saved", "économisées");
   $("#prodSummary").title = `${weekLabel(week)}${week.tasks?.length ? ` · ${week.done} / ${week.tasks.length} ${L("tasks done", "tâches faites")}` : ""}`;
   $("#pCount").textContent = week.tasks.length ? `${week.done} / ${week.tasks.length} ${L("done", "faites")}` : "";
-  $("#pSub").textContent = week.tasks.length ? "" : week.current === false ? L("No tasks that week", "Aucune tâche cette semaine-là") : L("Tasks appear as you work with Claude", "Les tâches apparaissent au fil de tes conversations");
+  $("#pSub").textContent = week.tasks.length ? "" : week.current === false ? L("No tasks that week", "Aucune tâche cette semaine-là") : L(`Tasks appear as you work with ${AI()}`, "Les tâches apparaissent au fil de tes conversations");
   // ranking by time saved, full list on demand
   const ranked = week.tasks.slice().sort((a, b) => b.savedH - a.savedH);
   const shown = showAllTasks ? ranked : ranked.slice(0, TOP_N);
@@ -793,8 +811,8 @@ function showTip(el, html) {
 $("#pTasks").addEventListener("mouseover", (e) => { const n = e.target.closest("[data-tip]"); if (n) showTip(n, n.dataset.tip); });
 $("#pTasks").addEventListener("mouseleave", () => (tip.hidden = true));
 const METHOD = () => LANG !== "fr"
-  ? "<b>How it's calculated</b><br>When a conversation pauses for a few minutes (or when you click Refresh), every item Claude actually produced since the last update (a fix, a feature, an email, a slide…) is classified by size, from XS to XL, against fixed reference points (e.g. dev: small fix 30 min, contained feature 75 min, feature touching data + UI or a script with real logic such as image processing 3 h, new app 7 h). The duration comes from that table, not from the model. Safeguards: improving or redoing something already counted is an iteration (30 min at most); the code Claude wrote can only cap the size, since it writes 3 to 5 times more lines than a developer would; a batch never counts more than 12 times Claude's working time. The time you spent steering the AI is subtracted. Click a task's hours to correct them: your corrections adjust future estimates for that type of work."
-  : "<b>Comment c'est calculé</b><br>Quand une conversation marque une pause de quelques minutes (ou quand tu cliques sur Rafraîchir), chaque élément réellement produit par Claude depuis la dernière mise à jour (un correctif, une fonctionnalité, un mail, une slide…) est classé par taille, de XS à XL, selon des repères fixes (ex. dev : petit correctif 30 min, fonctionnalité contenue 75 min, fonctionnalité qui touche données + interface ou script avec une vraie logique comme du traitement d'image 3 h, nouvelle app 7 h). La durée vient de ce tableau, pas du modèle. Garde-fous : améliorer ou refaire quelque chose de déjà compté est une itération (30 min au plus) ; le code écrit par Claude sert seulement de plafond, car il écrit 3 à 5 fois plus de lignes qu'un développeur ; un lot ne compte jamais plus de 12 fois le temps de travail de Claude. Le temps passé à piloter l'IA est retiré. Clique sur les heures d'une tâche pour les corriger : tes corrections ajustent les estimations suivantes pour ce type de travail.";
+  ? "<b>How it's calculated</b><br>When a conversation pauses for a few minutes (or when you click Refresh), every item the AI actually produced since the last update (a fix, a feature, an email, a slide…) is classified by size, from XS to XL, against fixed reference points (e.g. dev: small fix 30 min, contained feature 75 min, feature touching data + UI or a script with real logic such as image processing 3 h, new app 7 h). The duration comes from that table, not from the model. Safeguards: improving or redoing something already counted is an iteration (30 min at most); the code l'IA wrote can only cap the size, since it writes 3 to 5 times more lines than a developer would; a batch never counts more than 12 times the AI's working time. The time you spent steering the AI is subtracted. Click a task's hours to correct them: your corrections adjust future estimates for that type of work."
+  : "<b>Comment c'est calculé</b><br>Quand une conversation marque une pause de quelques minutes (ou quand tu cliques sur Rafraîchir), chaque élément réellement produit par l'IA depuis la dernière mise à jour (un correctif, une fonctionnalité, un mail, une slide…) est classé par taille, de XS à XL, selon des repères fixes (ex. dev : petit correctif 30 min, fonctionnalité contenue 75 min, fonctionnalité qui touche données + interface ou script avec une vraie logique comme du traitement d'image 3 h, nouvelle app 7 h). La durée vient de ce tableau, pas du modèle. Garde-fous : améliorer ou refaire quelque chose de déjà compté est une itération (30 min au plus) ; le code écrit par l'IA sert seulement de plafond, car il écrit 3 à 5 fois plus de lignes qu'un développeur ; un lot ne compte jamais plus de 12 fois le temps de travail de l'IA. Le temps passé à piloter l'IA est retiré. Clique sur les heures d'une tâche pour les corriger : tes corrections ajustent les estimations suivantes pour ce type de travail.";
 $("#pInfo").addEventListener("mouseenter", (e) => showTip(e.target, METHOD()));
 $("#pInfo").addEventListener("mouseleave", () => (tip.hidden = true));
 $("#pTasks").addEventListener("click", (e) => {
@@ -893,7 +911,7 @@ async function attach(files) {
       if (r.ok) paths.push((await r.json()).path);
     } catch {}
   }
-  // sent as a terminal paste: Claude Code then turns each image path into an [Image #n] attachment
+  // sent as a terminal paste: the CLI then turns each image path into an [Image #n] attachment
   for (const p of paths) send({ t: "in", id: active, data: "\x1b[200~" + p + "\x1b[201~" });
   if (paths.length) terms.get(active)?.term.focus();
 }
@@ -979,6 +997,14 @@ function versionDesc() {
   if (u?.checked) return L("Up to date", "À jour");
   return "";
 }
+function providerDesc() {
+  const next = L("Applies to new conversations; open ones keep theirs", "S'applique aux nouvelles conversations ; celles qui sont ouvertes gardent la leur");
+  if (!envInfo?.checked) return next;
+  if (!envInfo[provider()]) return L(`${CLI()} is not installed on this computer`, `${CLI()} n'est pas installé sur cet ordinateur`);
+  if (provider() === "codex" && !envInfo.codexReady) return L("Connecting to Codex…", "Connexion à Codex…");
+  if (provider() === "codex" && !envInfo.codexSignedIn) return L("Not signed in yet: open a new conversation, Codex asks you to sign in with ChatGPT", "Pas encore connecté : ouvre une nouvelle conversation, Codex te propose de te connecter avec ChatGPT");
+  return next;
+}
 const SETTINGS_UI = () => [
   { id: "appearance", title: L("Appearance", "Apparence"), rows: [
     { key: "theme", type: "themes", label: L("Theme", "Thème") },
@@ -993,9 +1019,19 @@ const SETTINGS_UI = () => [
     { key: "keepRunning", type: "toggle", label: L("Keep conversations running after quitting", "Garder les conversations actives après avoir quitté"),
       desc: L(`Otherwise quitting Shoal${IS_MAC ? " (⌘Q)" : ""} stops them; they are resumed at the next launch`, `Sinon quitter Shoal${IS_MAC ? " (⌘Q)" : ""} les arrête ; elles sont reprises au lancement suivant`) },
   ] },
+  { id: "ai", title: L("AI model", "Modèle d'IA"), rows: [
+    { key: "provider", type: "seg", label: L("AI used", "IA utilisée"), desc: providerDesc, options: [["claude", "Claude Code"], ["codex", "Codex (ChatGPT)"]] },
+    provider() === "codex"
+      ? { key: "codexModel", type: "select", label: L("Model", "Modèle"), desc: L("For new conversations (a resumed one keeps its own)", "Pour les nouvelles conversations (une reprise garde le sien)"),
+          options: [["", L("Codex setting", "Réglage de Codex")], ...(envInfo?.codexModels || []), ...(settings.codexModel && !(envInfo?.codexModels || []).some(([m]) => m === settings.codexModel) ? [[settings.codexModel, settings.codexModel]] : [])] }
+      : { key: "defaultModel", type: "select", label: L("Model", "Modèle"), desc: L("For new conversations (a resumed one keeps its own)", "Pour les nouvelles conversations (une reprise garde le sien)"),
+          options: [["", L("Claude Code setting", "Réglage de Claude Code")], ["opus", "Opus"], ["sonnet", "Sonnet"], ["haiku", "Haiku"]] },
+    { key: "light", type: "info", label: L("Small model", "Modèle léger"), value: LIGHT(), desc: L("Chosen automatically for titles, tags and hours saved. Uses the same account", "Choisi automatiquement pour les titres, les tags et les heures économisées. Passe par le même compte") },
+    { key: "recheck", type: "action", label: L("Just installed or signed in?", "Tu viens de l'installer ou de te connecter ?"), button: L("Check again", "Vérifier à nouveau") },
+  ] },
   { id: "notifications", title: "Notifications", rows: [
-    { key: "notifyDone", type: "toggle", label: L("Conversation finished", "Conversation terminée"), desc: L("Alert when Claude is done and hands back to you", "Alerte quand Claude a fini et te rend la main") },
-    { key: "notifyWaiting", type: "toggle", label: L("Question or permission", "Question ou autorisation"), desc: L("Alert when Claude is waiting for your reply or approval", "Alerte quand Claude attend ta réponse ou ton accord") },
+    { key: "notifyDone", type: "toggle", label: L("Conversation finished", "Conversation terminée"), desc: L("Alert when the AI is done and hands back to you", "Alerte quand l'IA a fini et te rend la main") },
+    { key: "notifyWaiting", type: "toggle", label: L("Question or permission", "Question ou autorisation"), desc: L("Alert when the AI is waiting for your reply or approval", "Alerte quand l'IA attend ta réponse ou ton accord") },
     { key: "systemNotif", type: "toggle", label: IS_MAC ? L("macOS notifications", "Notifications macOS") : L("System notifications", "Notifications système"), desc: L("When Shoal isn't in the foreground", "Quand Shoal n'est pas au premier plan") },
     { key: "sound", type: "toggle", label: L("Sound", "Son"), desc: L("A short chime with each alert", "Petit carillon avec chaque alerte") },
     { key: "badge", type: "seg", label: L("Dock badge", "Pastille du Dock"), desc: L("What the icon counts", "Ce qui est compté sur l'icône"),
@@ -1011,18 +1047,18 @@ const SETTINGS_UI = () => [
   ] },
   { id: "new", title: L("New conversations", "Nouvelles conversations"), rows: [
     { key: "defaultCwd", type: "text", label: L("Default folder", "Dossier par défaut"), desc: L("Empty = last folder used", "Vide = le dernier dossier utilisé"), placeholder: "~/Claude" },
-    { key: "defaultModel", type: "select", label: L("Model", "Modèle"), desc: L("For new conversations (a resumed one keeps its own)", "Pour les nouvelles conversations (une reprise garde le sien)"),
-      options: [["", L("Claude Code setting", "Réglage de Claude Code")], ["opus", "Opus"], ["sonnet", "Sonnet"], ["haiku", "Haiku"]] },
-    { key: "autoName", type: "toggle", label: L("Automatic emoji and title", "Emoji et titre automatiques"), desc: L("Picked by Haiku from the first message. Otherwise: its first words", "Choisis par Haiku au 1er message. Sinon : les premiers mots du message") },
+    { key: "trustFolders", type: "toggle", label: L("Trust the folders I open", "Faire confiance aux dossiers que j'ouvre"),
+      desc: L("No more “Do you trust this folder?” question. A folder's own settings can run code: turn this on only if you open folders you know. Never applied to your home folder", "Plus de question « Faites-vous confiance à ce dossier ? ». Les réglages d'un dossier peuvent exécuter du code : à activer si tu n'ouvres que des dossiers que tu connais. Jamais appliqué à ton dossier personnel") },
+    { key: "autoName", type: "toggle", label: L("Automatic emoji and title", "Emoji et titre automatiques"), desc: L(`Picked by ${LIGHT()} from the first message. Otherwise: its first words`, `Choisis par ${LIGHT()} au 1er message. Sinon : les premiers mots du message`) },
   ] },
   { id: "tags", title: "Tags", rows: [
     { key: "autoTag", type: "toggle", label: L("Tag new conversations automatically", "Taguer automatiquement les nouvelles conversations"),
-      desc: L("Haiku picks one of your tags from the first message, or none if nothing fits. You can change it at any time", "Haiku choisit un de tes tags d'après le 1er message, ou aucun si rien ne correspond. Tu peux le changer à tout moment") },
+      desc: L(`${LIGHT()} picks one of your tags from the first message, or none if nothing fits. You can change it at any time`, `${LIGHT()} choisit un de tes tags d'après le 1er message, ou aucun si rien ne correspond. Tu peux le changer à tout moment`) },
     { key: "tags", type: "tags", label: L("Your tags", "Tes tags"), desc: L("To sort conversations by project, company or personal life. Click a tag to rename it or change its color, drag to reorder", "Pour classer les conversations par projet, société ou vie perso. Clic sur un tag pour le renommer ou changer sa couleur, glisser pour réordonner") },
   ] },
   { id: "history", title: L("History", "Historique"), rows: [
     { key: "importHistory", type: "toggle", label: L("Show conversations made in the terminal", "Afficher les conversations faites dans le terminal"),
-      desc: L("Your Claude Code conversations of the last 30 days (2 messages or more) appear in History and can be resumed. Read locally", "Tes conversations Claude Code des 30 derniers jours (2 messages ou plus) apparaissent dans l'Historique et peuvent être reprises. Lecture locale") },
+      desc: L("Your Claude Code and Codex conversations of the last 30 days (2 messages or more) appear in History and can be resumed. Read locally", "Tes conversations Claude Code et Codex des 30 derniers jours (2 messages ou plus) apparaissent dans l'Historique et peuvent être reprises. Lecture locale") },
     { key: "importNow", type: "action", label: L("Import now", "Importer maintenant"), button: L("Import", "Importer"), needs: "importHistory" },
   ] },
   { id: "terminal", title: "Terminal", rows: [
@@ -1030,22 +1066,23 @@ const SETTINGS_UI = () => [
       options: [[2000, "2k"], [5000, "5k"], [10000, "10k"], [20000, "20k"]] },
   ] },
   { id: "productivity", title: L("Productivity", "Productivité"), rows: [
-    { key: "productivity", type: "toggle", label: L("Track hours saved", "Suivi des heures économisées"), desc: L("Haiku reviews your exchanges in batches, after each pause (tasks, hours, status line). Turning it off removes these calls", "Haiku analyse tes échanges par lots, à chaque pause (tâches, heures, ligne « où j'en suis »). Le couper supprime ces appels") },
+    { key: "productivity", type: "toggle", label: L("Track hours saved", "Suivi des heures économisées"), desc: L(`${LIGHT()} reviews your exchanges in batches, after each pause (tasks, hours, status line). Turning it off removes these calls`, `${LIGHT()} analyse tes échanges par lots, à chaque pause (tâches, heures, ligne « où j'en suis »). Le couper supprime ces appels`) },
   ] },
 ];
 const autoPreview = () => Math.max(1, Math.round((settings.weeklyTarget || 100) / Math.max(1, (settings.workdays || []).length)));
 
 // defaults (same as the server): a never-touched setting still shows as selected
 const SETTING_DEFAULTS = { sidebar: "right", theme: "malachite", lang: "en", keepRunning: false, importHistory: true, tags: [], autoTag: true, notifyDone: true, notifyWaiting: true, systemNotif: true, sound: true, badge: "all", showLimit: true, weeklyTarget: 100,
-  workdays: [1, 2, 3, 4, 5], dailyTarget: 0, warnAt: 80, overNotify: true, defaultCwd: "", defaultModel: "", autoName: true, fontSize: 13, scrollback: 5000, productivity: true };
+  workdays: [1, 2, 3, 4, 5], dailyTarget: 0, warnAt: 80, overNotify: true, defaultCwd: "", provider: "claude", defaultModel: "", codexModel: "", trustFolders: false, autoName: true, fontSize: 13, scrollback: 5000, productivity: true };
 function control(r) {
   const v = r.key === "lang" ? LANG : settings[r.key] ?? SETTING_DEFAULTS[r.key];
-  if (r.type === "toggle") return `<button class="switch" role="switch" aria-checked="${v !== false}" data-k="${r.key}" aria-label="${esc(r.label)}"><i></i></button>`;
+  if (r.type === "toggle") return `<button class="switch" role="switch" aria-checked="${!!v}" data-k="${r.key}" aria-label="${esc(r.label)}"><i></i></button>`;
   if (r.type === "seg") return `<div class="seg">${r.options.map(([val, lbl]) => `<button data-k="${r.key}" data-v="${esc(val)}" class="${String(v) === String(val) ? "on" : ""}">${esc(lbl)}</button>`).join("")}</div>`;
   if (r.type === "days") return `<div class="seg days">${WD().map(([d, l]) => `<button data-k="workdays" data-d="${d}" class="${(v || []).includes(d) ? "on" : ""}" title="${dayLong(d)}">${l}</button>`).join("")}</div>`;
   if (r.type === "select") return `<select class="s-input" data-k="${r.key}">${r.options.map(([val, lbl]) => `<option value="${esc(val)}" ${v === val ? "selected" : ""}>${esc(lbl)}</option>`).join("")}</select>`;
   if (r.type === "num") return `<span class="s-num"><input class="s-input" type="number" data-k="${r.key}" min="${r.min}" max="${r.max}" step="${r.step}" value="${r.auto && !v ? "" : v ?? ""}" placeholder="${r.auto ? autoPreview() : ""}"><span>${r.unit || ""}</span></span>`;
   if (r.type === "themes") return "";
+  if (r.type === "info") return `<span class="s-info">${esc(r.value)}</span>`;
   if (r.type === "action") return `<button class="btn btn-ghost btn-sm" data-run="${r.key}">${esc(r.button)}</button>`;
   if (r.type === "tags") return "";
   if (r.type === "text") return `<input class="s-input s-text mono" data-k="${r.key}" value="${esc(short(v || ""))}" placeholder="${esc(r.placeholder || "")}" spellcheck="false">`;
@@ -1066,7 +1103,7 @@ const THEME_LIST = () => [
 ];
 function themePickerHTML() {
   const cur = settings.theme || "malachite";
-  return `<div class="s-row s-col"><div class="s-lbl"><b>${L("Theme", "Thème")}</b>${isLightTheme() ? `<span>${L("Tip: in Claude Code, type /theme and pick a light theme so its text stays readable.", "Astuce : dans Claude Code, tape /theme et choisis un thème clair pour que son texte reste lisible.")}</span>` : ""}</div>
+  return `<div class="s-row s-col"><div class="s-lbl"><b>${L("Theme", "Thème")}</b>${isLightTheme() ? `<span>${L("Tip: in the conversation, type /theme and pick a light theme so its text stays readable.", "Astuce : dans la conversation, tape /theme et choisis un thème clair pour que son texte reste lisible.")}</span>` : ""}</div>
     <div class="themes">${THEME_LIST().map(([id, name, c]) => `<button class="theme-card${cur === id ? " on" : ""}" data-theme-pick="${id}">
       <span class="theme-prev" style="--p-bg:${c[0]};--p-term:${c[1]};--p-side:${c[2]};--p-acc:${c[3]};--p-line:${c[4]}"><i></i><b></b></span><span class="theme-name">${esc(name)}</span></button>`).join("")}</div></div>`;
 }
@@ -1101,6 +1138,7 @@ $("#setBody").addEventListener("click", (e) => {
   if (pick) { saveSetting({ theme: pick.dataset.themePick }); return; }
   const run = e.target.closest("[data-run]");
   if (run?.dataset.run === "importNow") { send({ t: "importHistory" }); run.textContent = "…"; return; }
+  if (run?.dataset.run === "recheck") { send({ t: "recheck" }); run.textContent = "…"; return; }
   if (run?.dataset.run === "tour") { startTour(); return; }
   if (run?.dataset.run === "version") {
     if (!updateInfo?.newer) { updateChecking = true; send({ t: "checkUpdate" }); renderSettings(); return; }
@@ -1111,7 +1149,7 @@ $("#setBody").addEventListener("click", (e) => {
   if (ed) { e.stopPropagation(); openTagEditor(ed, ed.dataset.tagedit || ed.dataset.id); return; }
   const b = e.target.closest("button[data-k]"); if (!b) return;
   const k = b.dataset.k;
-  if (b.classList.contains("switch")) saveSetting({ [k]: settings[k] === false });
+  if (b.classList.contains("switch")) saveSetting({ [k]: !(settings[k] ?? SETTING_DEFAULTS[k]) });
   else if (k === "workdays") {
     const d = Number(b.dataset.d), cur = new Set(settings.workdays || []);
     cur.has(d) ? cur.delete(d) : cur.add(d);
@@ -1147,8 +1185,8 @@ function openSettings(open = true, section) {
 function renderStats(m) {
   const mb = (b) => Math.round(b / 1048576);
   $("#setStats").title = `Shoal ${appVersion}`;
-  $("#setStats").textContent = L(`Server: ${mb(m.rss)} MB · terminal buffers: ${mb(m.buffers)} MB · ${m.haiku} Haiku call${m.haiku > 1 ? "s" : ""} in ${Math.round(m.uptime / 3600)} h`,
-    `Serveur : ${mb(m.rss)} Mo · tampons des terminaux : ${mb(m.buffers)} Mo · ${m.haiku} appel${m.haiku > 1 ? "s" : ""} Haiku depuis ${Math.round(m.uptime / 3600)} h`);
+  $("#setStats").textContent = L(`Server: ${mb(m.rss)} MB · terminal buffers: ${mb(m.buffers)} MB · ${m.light} background call${m.light > 1 ? "s" : ""} in ${Math.round(m.uptime / 3600)} h`,
+    `Serveur : ${mb(m.rss)} Mo · tampons des terminaux : ${mb(m.buffers)} Mo · ${m.light} appel${m.light > 1 ? "s" : ""} en arrière-plan depuis ${Math.round(m.uptime / 3600)} h`);
 }
 window.shoal?.onOpenSettings?.(() => openSettings(true)); // app menu → Settings…
 $("#setBtn").addEventListener("click", (e) => { e.stopPropagation(); openSettings(true); });
@@ -1163,7 +1201,7 @@ document.addEventListener("keydown", (e) => {
 // ---------------------------------------------------------------- first-launch tour: each panel highlighted in turn, the rest dimmed
 const TOUR = () => [
   { sel: ".term-card", title: L("Your conversation", "Ta conversation"),
-    text: L("The conversation you're working on, in large. It's the real Claude Code: type, paste or drop images here.", "La conversation sur laquelle tu travailles, en grand. C'est le vrai Claude Code : tape, colle ou dépose des images ici.") },
+    text: L(`The conversation you're working on, in large. It's the real ${CLI()}: type, paste or drop images here.`, `La conversation sur laquelle tu travailles, en grand. C'est le vrai ${CLI()} : tape, colle ou dépose des images ici.`) },
   { sel: ".new-row", title: L("New conversation", "Nouvelle conversation"),
     text: L(`Start as many as you need (${kbd("k")}). The folder button lets you pick where it starts.`, `Lance-en autant que tu veux (${kbd("k")}). Le bouton dossier permet de choisir où elle démarre.`) },
   { sel: "#convs", title: L("All your conversations", "Toutes tes conversations"),
@@ -1171,9 +1209,9 @@ const TOUR = () => [
   { sel: ".tabs", alsoSel: "#tagBar", title: L("History and tags", "Historique et tags"),
     text: L("Find and resume past conversations, including those made in the terminal. Filter both lists by tag.", "Retrouve et reprends les conversations passées, même celles faites dans le terminal. Filtre les deux listes par tag.") },
   { sel: "#usageCard", title: L("Weekly limit", "Limite de la semaine"),
-    text: L("How much of your weekly Claude limit is used, when it resets, and today's pace against your daily goal.", "La part de ta limite Claude utilisée cette semaine, la date du reset, et ton rythme du jour par rapport à ton objectif.") },
+    text: L("How much of your weekly limit is used, when it resets, and today's pace against your daily goal.", "La part de ta limite utilisée cette semaine, la date du reset, et ton rythme du jour par rapport à ton objectif.") },
   { sel: "#prodCard", title: L("Hours saved", "Heures économisées"),
-    text: L("An estimate of the work Claude did for you this week, task by task. Click the hours of a task to correct them.", "Une estimation du travail que Claude a fait pour toi cette semaine, tâche par tâche. Clique sur les heures d'une tâche pour les corriger.") },
+    text: L("An estimate of the work the AI did for you this week, task by task. Click the hours of a task to correct them.", "Une estimation du travail que l'IA a fait pour toi cette semaine, tâche par tâche. Clique sur les heures d'une tâche pour les corriger.") },
   { sel: "#setBtn", title: L("Settings", "Réglages"),
     text: L(`Themes, tags, notifications, goals… everything is here (${kbd(",")}). You can replay this tour from there.`, `Thèmes, tags, notifications, objectifs… tout est ici (${kbd(",")}). Tu peux relancer ce parcours depuis là.`) },
 ];

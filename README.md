@@ -5,8 +5,8 @@
 <h1 align="center">Shoal</h1>
 
 <p align="center">
-  <b>The desktop app for running several Claude Code sessions side by side.</b><br>
-  The real Claude Code CLI, with the comfort of a desktop app: live status, notifications, auto-named conversations, tags, history, weekly-limit tracking and hours-saved stats.
+  <b>The desktop app for running several Claude Code or Codex sessions side by side.</b><br>
+  The real CLI, with the comfort of a desktop app: live status, notifications, auto-named conversations, tags, history, weekly-limit tracking and hours-saved stats.
 </p>
 
 <p align="center">
@@ -70,14 +70,14 @@ Desktop chat apps solve the comfort part, but you lose what makes Claude Code gr
   <img src="docs/screenshot-light.png" alt="Amber light theme, history filtered by tag" width="100%">
 </p>
 
-> Shoal is built for **Anthropic's Claude Code**. Its terminals can run any command-line agent, but live status, naming, limits and history rely on Claude Code's hooks and status line. Support for other agents such as **OpenAI Codex CLI**, **Google Gemini CLI**, **Aider** or **opencode** is on the [roadmap](#roadmap): contributions welcome.
+> Shoal works with **Anthropic's Claude Code** and **OpenAI's Codex CLI** (see [Choose your AI](#ai)). Support for other agents such as **Google Gemini CLI**, **Aider** or **opencode** is on the [roadmap](#roadmap): contributions welcome.
 >
-> Shoal is an independent open-source project, not affiliated with or endorsed by Anthropic.
+> Shoal is an independent open-source project, not affiliated with or endorsed by Anthropic or OpenAI.
 
 ## Requirements
 
 - **macOS** 13 or later (Apple silicon or Intel), or **Windows 10/11** (x64, *experimental*, see below).
-- **Claude Code**, installed and signed in once in a terminal:
+- **Claude Code** or **Codex CLI** (or both). For Codex, see [Choose your AI](#ai). For Claude Code, install it and sign in once in a terminal:
   ```sh
   curl -fsSL https://claude.ai/install.sh | bash
   claude          # sign in, then quit with /exit
@@ -144,15 +144,33 @@ The Windows version is built and smoke-tested automatically on a Windows machine
 | ⌘, | Settings |
 | ⇧Enter | New line in the prompt |
 
-- **New conversation**: the green button (folder button next to it: pick where it starts). New conversations open in `~/Shoal` by default (Claude Code asks once whether you trust that folder); change it in Settings.
+- **New conversation**: the green button (folder button next to it: pick where it starts). New conversations open in `~/Shoal` by default; change it in Settings.
 - **Rename** a conversation: double-click its title. **Close** it: hover its card and click ×.
 - **Tag** a conversation: hover its card and click the tag icon. Create tags in **Settings → Tags**; the chips above the list filter both open conversations and History.
 - **Images**: paste a screenshot (⌘V) or drop an image on the terminal; it is attached to the prompt like in Claude Code.
-- **Closing the window** keeps your conversations running. **⌘Q** stops them; they are resumed (`claude --resume`) the next time you open Shoal. You can choose to keep them running after quitting in Settings.
+- **Closing the window** keeps your conversations running. **⌘Q** stops them; they are resumed the next time you open Shoal. You can choose to keep them running after quitting in Settings.
+
+<a id="ai"></a>
+## Choose your AI
+
+**Settings → AI model** switches between **Claude Code** and **Codex** (ChatGPT). If only Codex is installed, Shoal picks it by itself.
+
+To use Codex: `npm install -g @openai/codex` (needs [Node.js](https://nodejs.org)), choose it in Settings, then open a new conversation: Codex asks you to sign in with ChatGPT. On Windows it also asks once how to set up its sandbox.
+
+- Everything works with both: live status, permission requests, titles, tags, status lines, hours saved, context, limits, history and resume.
+- Titles, tags and hours saved use the small model of the same provider: Haiku with Claude Code, the newest *Luna* model with Codex.
+- The choice applies to new conversations. Open ones, and those you resume from History, keep the AI they were started with; the limits shown are those of the displayed conversation.
+- Shoal needs a recent Codex: it was tested with version 0.180. With an older one that lacks what Shoal needs, conversations run but their status is not followed, and Shoal tells you to update.
+
+### Folder trust
+
+Claude Code and Codex ask whether you trust a folder before working in it, and remember the answer, except for your home folder where Claude Code asks every time. New conversations therefore never start there: they open in the last folder used, or `~/Shoal`, which is trusted in advance.
+
+**Settings → New conversations → Trust the folders I open** removes the question everywhere else (never for your home folder). It is off by default: the settings stored in a folder can run code, so only turn it on if you know the folders you open.
 
 ## Settings
 
-Appearance (theme, sidebar on the left or right, text size) · language · notifications (finished, waiting, macOS, sound, Dock badge) · weekly goal, working days, daily goal and warning threshold (or no weekly limit tracking at all, for plans without one) · default folder and model for new conversations · automatic emoji and title · terminal text size and memory · tags · history import · hours-saved tracking.
+Appearance (theme, sidebar on the left or right, text size) · language · notifications (finished, waiting, macOS, sound, Dock badge) · weekly goal, working days, daily goal and warning threshold (or no weekly limit tracking at all, for plans without one) · AI and model for new conversations · default folder and folder trust · automatic emoji and title · terminal text size and memory · tags · history import · hours-saved tracking.
 
 <a id="privacy"></a>
 ## Privacy
@@ -161,17 +179,18 @@ Shoal runs entirely on your Mac. There is no Shoal server, account, analytics or
 
 - The app talks to a local server bound to `127.0.0.1` only. It is protected by a random access token that is given to the Shoal window and never served over HTTP; requests from web pages (other origins or hostnames) are rejected.
 - Your data (settings, history, tags, tasks, pasted images) lives in `~/Library/Application Support/Shoal`, readable by your user only. Pasted images are deleted after 30 days.
-- Conversations are regular Claude Code sessions: what they send to Anthropic is exactly what Claude Code sends.
-- **Background model calls.** Three optional features use small, tool-less `claude -p --model haiku` calls through your own Claude Code login, which count towards your usage:
+- Conversations are regular Claude Code or Codex sessions: what they send to Anthropic or OpenAI is exactly what these tools send.
+- **Background model calls.** These optional features use small, tool-less calls (`claude -p --model haiku`, or `codex exec` with its small model) through your own login, which count towards your usage:
   - naming a conversation (its first message, up to 600 characters);
-  - hours saved (after each reply: your recent messages, the end of Claude's answer, and the names of this week's tasks);
+  - hours saved (after each reply: your recent messages, the end of the AI's answer, and the names of this week's tasks);
   - emojis and tags for imported history (titles and first messages);
   - automatic tag of a new conversation (done in the same call as its name).
 
   Each one can be turned off in Settings.
-- History import reads your Claude Code transcripts in `~/.claude/projects` locally, to list the last 30 days of conversations. It can be turned off.
+- History import reads your Claude Code and Codex transcripts (`~/.claude/projects`, `~/.codex/sessions`) locally, to list the last 30 days of conversations. It can be turned off.
 - **Update check.** At launch and twice a day, Shoal asks GitHub which release is the latest (one request to `github.com/romainmourad/Shoal/releases/latest`, nothing about you is sent).
-- Shoal never modifies your `~/.claude/settings.json`: its hooks and status line are passed to the conversations it starts with `claude --settings`.
+- Shoal never modifies your `~/.claude/settings.json`: its hooks and status line are passed to the conversations it starts with `claude --settings`. To answer the folder trust question in advance, it writes that single answer in `~/.claude.json`.
+- Shoal never modifies your `~/.codex/config.toml`: its hooks and folder trust are in a separate profile, `~/.codex/shoal-app.config.toml`, only used by the conversations it starts. Codex requires hooks to be approved: Shoal approves its own, and only those.
 
 ## How it works
 
@@ -181,10 +200,11 @@ Shoal.app (Electron)
  └─ local server: src/server/server.mjs (Electron's Node, 127.0.0.1)
      ├─ one pseudo-terminal per conversation: your shell → claude --settings <Shoal hooks>
      ├─ Claude Code hooks (src/hooks/hook.py): working / done / waiting / permission
-     └─ status line (src/hooks/statusline.py): context size and weekly limits
+     ├─ status line (src/hooks/statusline.py): context size and weekly limits
+     └─ Codex (src/server/codex.mjs): same hooks through a profile, context and limits read from its transcripts
 ```
 
-Hours saved: after each reply, Haiku lists what was actually produced (a fix, an email, a slide, an analysis…) and classifies each item by **size** (XS to XL). Models are poor at producing durations but good at classifying, so the minutes come from a fixed table ([`src/server/estimate.mjs`](src/server/estimate.mjs)), with three safeguards: an improvement of something already counted is an iteration (30 min at most); the lines of code Claude wrote only cap the size (it writes 3 to 5 times more than a developer would); and a reply never counts more than 6× Claude's working time. The time you spent steering Claude is subtracted. Click the hours of a task to correct them: corrections build a multiplier per type of work (dev, email, visual…) applied to later estimates.
+Hours saved: after each reply, the small model lists what was actually produced (a fix, an email, a slide, an analysis…) and classifies each item by **size** (XS to XL). Models are poor at producing durations but good at classifying, so the minutes come from a fixed table ([`src/server/estimate.mjs`](src/server/estimate.mjs)), with three safeguards: an improvement of something already counted is an iteration (30 min at most); the lines of code Claude wrote only cap the size (it writes 3 to 5 times more than a developer would); and a reply never counts more than 6× Claude's working time. The time you spent steering Claude is subtracted. Click the hours of a task to correct them: corrections build a multiplier per type of work (dev, email, visual…) applied to later estimates.
 
 ## Build from source
 
@@ -196,21 +216,23 @@ npm install
 npm start            # run in development
 npm run dist:mac     # build dist/Shoal-<version>-mac-{arm64,x64}.zip
 npm run dist:win     # build dist/Shoal-<version>-win-x64.zip
+node scripts/unit.mjs    # quick checks
 node scripts/smoke.mjs   # start the server, open a real terminal, check it works
+npm run test:codex       # same with the real Codex CLI and a fake local model
 ```
 
 `SHOAL_DATA=/some/folder SHOAL_PORT=4800 npm start` runs a separate instance with its own data, which is handy for development.
 
 ## Troubleshooting
 
-- **"Almost ready" banner**: Shoal could not find `claude` or `python3` through your login shell. Install the missing one, then click **Check again**.
+- **"Almost ready" banner**: Shoal could not find `claude` (or `codex`) or `python3` through your login shell. Install the missing one, then click **Check again**.
 - **Statuses don't update** (a conversation stays "Working"): check that `python3 --version` works in a terminal, then close and reopen the conversation.
 - **Logs**: `~/Library/Application Support/Shoal/server.log` (Windows: `%APPDATA%\Shoal\server.log`).
 
 ## Roadmap
 
 - Windows: real-world testing and a signed installer.
-- Adapters for other terminal agents: OpenAI Codex CLI, Google Gemini CLI, Aider, opencode.
+- Adapters for other terminal agents: Google Gemini CLI, Aider, opencode.
 - Linux build.
 - Per-item corrections in the hours-saved detail.
 

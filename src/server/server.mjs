@@ -1,5 +1,5 @@
-// Shoal server: runs Claude Code conversations in pseudo-terminals, tracks their state through
-// Claude Code hooks, names each conversation (emoji + title, via Haiku), estimates the hours saved,
+// Shoal server: runs Claude Code and Codex conversations in pseudo-terminals, tracks their state through
+// hooks, names each conversation (emoji + title, via a small model: Haiku, or its Codex counterpart), estimates the hours saved,
 // and serves the web UI shown in the Shoal window. Everything stays on 127.0.0.1.
 import http from "node:http";
 import https from "node:https";
@@ -13,6 +13,8 @@ import { createRequire } from "node:module";
 import pty from "node-pty";
 import { WebSocketServer } from "ws";
 import { SIZE_GUIDE, priceItems, typeMultipliers, dominantType } from "./estimate.mjs";
+import * as codex from "./codex.mjs";
+import { trustForClaude } from "./trust.mjs";
 
 const require = createRequire(import.meta.url);
 const VERSION = JSON.parse(fs.readFileSync(new URL("../../package.json", import.meta.url), "utf8")).version;
@@ -56,11 +58,12 @@ const written = new Map();
 const writeJSON = (f, v) => { const s = JSON.stringify(v, null, 1); if (written.get(f) === s) return; written.set(f, s); fs.writeFileSync(path.join(DATA, f), s, { mode: 0o600 }); };
 
 // ---------- settings (⚙ panel in the UI): data/settings.json
+const PROVIDERS = ["claude", "codex"];
 const DEFAULTS = {
   lang: "en", theme: "malachite", sidebar: "right", keepRunning: false,
   notifyDone: true, notifyWaiting: true, systemNotif: true, sound: true, badge: "all",
   showLimit: true, weeklyTarget: 100, workdays: [1, 2, 3, 4, 5], dailyTarget: 0, warnAt: 80, overNotify: true,
-  defaultCwd: "", defaultModel: "", autoName: true,
+  defaultCwd: "", provider: "claude", defaultModel: "", codexModel: "", trustFolders: false, autoName: true,
   fontSize: 13, scrollback: 5000, productivity: true,
   importHistory: true, tags: [], autoTag: true,
 };
@@ -68,8 +71,9 @@ const TAG_COLORS = ["default", "gray", "brown", "orange", "yellow", "green", "bl
 const clamp = (v, a, b, d) => (Number.isFinite(Number(v)) ? Math.min(b, Math.max(a, Math.round(Number(v)))) : d);
 function cleanSettings(raw = {}, base = DEFAULTS) {
   const s = { ...base };
-  for (const k of ["autoTag", "importHistory", "keepRunning", "notifyDone", "notifyWaiting", "systemNotif", "sound", "showLimit", "overNotify", "autoName", "productivity"]) if (typeof raw[k] === "boolean") s[k] = raw[k];
+  for (const k of ["trustFolders", "autoTag", "importHistory", "keepRunning", "notifyDone", "notifyWaiting", "systemNotif", "sound", "showLimit", "overNotify", "autoName", "productivity"]) if (typeof raw[k] === "boolean") s[k] = raw[k];
   if (["en", "fr"].includes(raw.lang)) s.lang = raw.lang;
+  if (PROVIDERS.includes(raw.provider)) s.provider = raw.provider;
   if (["left", "right"].includes(raw.sidebar)) s.sidebar = raw.sidebar;
   if (["malachite", "amethyst", "amber", "dark", "light", "malachite-light", "lavender", "amber-light"].includes(raw.theme)) s.theme = raw.theme;
   if (["all", "waiting", "none"].includes(raw.badge)) s.badge = raw.badge;
@@ -82,6 +86,7 @@ function cleanSettings(raw = {}, base = DEFAULTS) {
     if (!d) s.defaultCwd = ""; else if (fs.existsSync(d) && fs.statSync(d).isDirectory()) s.defaultCwd = path.resolve(d);
   }
   if (typeof raw.defaultModel === "string" && /^[a-z0-9.\-[\]]{0,40}$/i.test(raw.defaultModel)) s.defaultModel = raw.defaultModel;
+  if (typeof raw.codexModel === "string" && /^[a-z0-9.\-]{0,60}$/i.test(raw.codexModel)) s.codexModel = raw.codexModel;
   if (raw.fontSize != null) s.fontSize = clamp(raw.fontSize, 10, 20, s.fontSize);
   if ([2000, 5000, 10000, 20000].includes(Number(raw.scrollback))) s.scrollback = Number(raw.scrollback);
   // user-defined tags: { id, name, color }
@@ -92,19 +97,21 @@ function cleanSettings(raw = {}, base = DEFAULTS) {
   return s;
 }
 let settings = cleanSettings(readJSON("settings.json", {}));
-// language of the texts Haiku writes (titles, tasks, status lines): the UI language
+// language of the texts the small model writes (titles, tasks, status lines): the UI language
 const outLang = () => (settings.lang === "fr" ? "French" : "English");
 
-let usage = readJSON("usage.json", null);                 // weekly / 5-hour limits (reliable value = highest of the window)
+// weekly / 5-hour limits, per provider (reliable value = highest of the window), and usage at the start of each day, for the daily goal
+const usage = { claude: readJSON("usage.json", null), codex: readJSON("usage-codex.json", null) };
+const usageDays = { claude: readJSON("usage-days.json", null) || { window: 0, days: {} }, codex: readJSON("usage-days-codex.json", null) || { window: 0, days: {} } };
+const usageFile = (name, provider) => (provider === "claude" ? `${name}.json` : `${name}-${provider}.json`);
 let taskStore = readJSON("tasks.json", { tasks: [] });    // tasks of the week (goals that may span several conversations)
-let usageDays = readJSON("usage-days.json", { window: 0, days: {} }); // usage at the start of each day, for the daily goal
 let history = readJSON("history.json", { items: [] });    // past conversations that mattered
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 let recents = (readJSON("recents.json", null) || []).filter((d, i, a) => typeof d === "string" && fs.existsSync(d) && a.indexOf(d) === i);
 
 // ---------- environment: Claude Code and Python, found through the user's login shell
 // (an app started from the Dock gets a minimal PATH, while the terminal sees the user's real one)
-const env = { claude: "", python: "", checked: false };
+const env = { claude: "", codex: "", python: "", checked: false, path: "", codexInfo: null, codexHooks: false, codexReady: Promise.resolve() };
 function checkPython(py, args, done) {
   if (!py) return done("");
   // macOS ships a /usr/bin/python3 stub (offers to install the Command Line Tools) and Windows a python.exe stub (opens the Store): check it really runs
@@ -116,6 +123,7 @@ function findTools() {
       // Windows: PATH of the user (the app inherits it), plus the default install places
       const local = process.env.LOCALAPPDATA || path.join(HOME, "AppData/Local");
       env.claude = whereSync("claude.exe") || whereSync("claude.cmd") || [path.join(HOME, ".local/bin/claude.exe"), path.join(local, "Programs/claude/claude.exe")].find(fs.existsSync) || "";
+      env.codex = whereSync("codex.exe") || whereSync("codex.cmd") || [path.join(process.env.APPDATA || "", "npm/codex.cmd"), path.join(local, "Programs/OpenAI/Codex/bin/codex.exe")].find(fs.existsSync) || "";
       const pyDirs = (() => { try { return fs.readdirSync(path.join(local, "Programs/Python")).map((d) => path.join(local, "Programs/Python", d, "python.exe")); } catch { return []; } })();
       const candidates = [whereSync("py.exe") && [whereSync("py.exe"), ["-3"]], whereSync("python.exe") && [whereSync("python.exe"), []], ...pyDirs.filter(fs.existsSync).map((p) => [p, []])].filter(Boolean);
       const next = () => {
@@ -125,10 +133,12 @@ function findTools() {
       };
       return next();
     }
-    execFile(SHELL, ["-lic", 'echo "SHOAL_CLAUDE=$(command -v claude)"; echo "SHOAL_PY=$(command -v python3)"'], { timeout: 15000, env: { ...process.env, SHOAL_INTERNAL: "1" } }, (_e, out = "") => {
+    execFile(SHELL, ["-lic", 'echo "SHOAL_CLAUDE=$(command -v claude)"; echo "SHOAL_CODEX=$(command -v codex)"; echo "SHOAL_PY=$(command -v python3)"; echo "SHOAL_PATH=$PATH"'], { timeout: 15000, env: { ...process.env, SHOAL_INTERNAL: "1" } }, (_e, out = "") => {
       const pick = (k) => (String(out).match(new RegExp(`^${k}=(/.*)$`, "m")) || [])[1]?.trim() || "";
       const claudeGuess = [path.join(HOME, ".local/bin/claude"), path.join(HOME, ".claude/local/claude"), "/opt/homebrew/bin/claude", "/usr/local/bin/claude"].find(fs.existsSync);
       env.claude = pick("SHOAL_CLAUDE") || claudeGuess || "";
+      env.codex = pick("SHOAL_CODEX") || ["/opt/homebrew/bin/codex", "/usr/local/bin/codex", path.join(HOME, ".local/bin/codex")].find(fs.existsSync) || "";
+      env.path = pick("SHOAL_PATH"); // the npm version of Codex is a Node script: `node` must be found too
       const py = pick("SHOAL_PY") || ["/opt/homebrew/bin/python3", "/usr/local/bin/python3", "/usr/bin/python3"].find(fs.existsSync) || "";
       checkPython(py, [], (ok) => { env.python = ok; env.pyArgs = []; env.checked = true; resolve(); });
     });
@@ -152,6 +162,25 @@ function writeClaudeSettings() {
 }
 writeClaudeSettings();
 
+// Codex: what the installed version supports, its models, and the Shoal profile (see codex.mjs). In the background:
+// only what needs Codex waits for it.
+const toolEnv = (extra) => cleanEnv({ ...(env.path ? { PATH: env.path } : {}), SHOAL_INTERNAL: "1", ...extra });
+function prepareCodex() {
+  env.codexReady = (async () => {
+    if (!env.codex) { env.codexInfo = null; env.codexHooks = false; return; }
+    const [info, hooks] = await Promise.all([codex.inspect(env.codex, toolEnv()),
+      codex.prepareProfile({ bin: env.codex, python: env.python, pyArgs: env.pyArgs, script: path.join(HOOKS, "hook.py"), scratch: path.join(DATA, "codex-probe"), env: toolEnv() })]);
+    env.codexInfo = info; env.codexHooks = hooks && info.profiles;
+  })().catch((e) => console.error("Shoal: Codex setup failed:", e.message)).finally(() => broadcastState());
+  return env.codexReady;
+}
+const canRun = (provider) => !!env[provider];
+// folders whose trust question is answered in advance: Shoal's own workspace, and the others if the user chose so
+function trustFolder(provider, cwd) {
+  if (!settings.trustFolders && path.resolve(cwd) !== WORKSPACE) return;
+  if (provider === "claude") trustForClaude(cwd); else if (path.resolve(cwd) !== HOME) codex.writeProfile([cwd]);
+}
+
 // ---------- conversations
 const sessions = new Map(); // id -> session
 let counter = 0;
@@ -160,8 +189,8 @@ const SPARE = "📊 🧾 🎬 🎙️ 🛠️ 🐛 🚀 📈 💼 🏗️ 📚 �
 
 // only the fields the UI needs go over the wire
 function publicSession(s) {
-  const { id, num, cwd, emoji, title, named, state, unread, ctx, model, note, waitKind, permission, lastActivity, tag } = s;
-  return { id, num, cwd, emoji, title, named, state, unread, ctx, model, note, waitKind, permission, lastActivity, tag };
+  const { id, num, cwd, emoji, title, named, state, unread, ctx, model, note, waitKind, permission, lastActivity, tag, provider } = s;
+  return { id, num, cwd, emoji, title, named, state, unread, ctx, model, note, waitKind, permission, lastActivity, tag, provider };
 }
 
 function cleanEnv(extra) {
@@ -173,7 +202,9 @@ const shq = (s) => `'${String(s).replace(/'/g, "'\\''")}'`;
 
 function defaultFolder() {
   if (settings.defaultCwd && fs.existsSync(settings.defaultCwd)) return settings.defaultCwd;
-  if (recents[0]) return recents[0];
+  // never the home folder: Claude Code does not remember its trust, so it would ask again every time
+  const last = recents.find((d) => path.resolve(d) !== HOME);
+  if (last) return last;
   try { fs.mkdirSync(WORKSPACE, { recursive: true }); return WORKSPACE; } catch { return HOME; }
 }
 
@@ -192,33 +223,37 @@ function modePrefix(modes) { // alternate screen first (it switches buffers), th
 }
 
 function createSession(cwd, resume, model, { remember = true } = {}) {
-  if (!model && !resume) model = settings.defaultModel;
+  // a resumed conversation goes back to the CLI it was made with (entries from before Codex support have no provider)
+  const provider = resume ? resume.provider || "claude" : settings.provider;
+  if (!model && !resume) model = provider === "codex" ? settings.codexModel : settings.defaultModel;
   cwd = cwd && fs.existsSync(cwd) ? cwd : defaultFolder();
   if (!resume && path.resolve(cwd) === HOME) cwd = defaultFolder(); // a resumed conversation stays in its own folder
-  const resumeArg = resume && UUID.test(resume.sid) ? ` --resume ${resume.sid}` : "";
+  const resumeSid = resume && UUID.test(resume.sid) ? resume.sid : "";
   const id = crypto.randomBytes(6).toString("hex");
   const num = ++counter;
   const modelArg = model && /^[a-z0-9.\-[\]]+$/i.test(model) ? model : "";
+  trustFolder(provider, cwd);
+  const cmd = provider === "codex"
+    ? [env.codex || "codex", ...codex.sessionArgs(env.codexInfo, { model: modelArg, resume: resumeSid })]
+    : [env.claude || "claude", "--settings", CLAUDE_SETTINGS, ...(resumeSid ? ["--resume", resumeSid] : []), ...(modelArg ? ["--model", modelArg] : [])];
   let file, args;
-  if (WIN) { // PowerShell: run claude, then stay in the shell (-NoExit) like on macOS
-    const ps = (x) => `'${String(x).replace(/'/g, "''")}'`;
-    file = SHELL; args = ["-NoLogo", "-NoExit", "-Command", `& ${ps(env.claude || "claude")} --settings ${ps(CLAUDE_SETTINGS)}${resumeArg}${modelArg ? ` --model ${ps(modelArg)}` : ""}`];
+  if (WIN) { // PowerShell: run the CLI, then stay in the shell (-NoExit) like on macOS
+    file = SHELL; args = ["-NoLogo", "-NoExit", "-Command", `& ${cmd.map((x) => `'${String(x).replace(/'/g, "''")}'`).join(" ")}`];
   } else {
-    const claude = env.claude ? shq(env.claude) : "claude";
-    file = SHELL; args = ["-l", "-i", "-c", `${claude} --settings ${shq(CLAUDE_SETTINGS)}${resumeArg}${modelArg ? ` --model ${shq(modelArg)}` : ""}; exec ${shq(SHELL)} -l`];
+    file = SHELL; args = ["-l", "-i", "-c", `${cmd.map(shq).join(" ")}; exec ${shq(SHELL)} -l`];
   }
   const term = pty.spawn(file, args, {
     name: "xterm-256color", cols: 120, rows: 40, cwd,
     env: cleanEnv({ SHOAL_ID: id, SHOAL_PORT: String(PORT), SHOAL_TOKEN: TOKEN, SHOAL_DATA: DATA }),
   });
   const s = {
-    id, num, cwd, emoji: "", title: "", named: false, gen: 0, naming: -1,
+    id, num, cwd, provider, emoji: "", title: "", named: false, gen: 0, naming: -1,
     state: "idle", unread: false, ctx: null, model: "", claudeSession: "", prompts: 0, pending: [], note: "", waitKind: "", lastTool: null, permission: null,
     taskId: "", lastPromptAt: 0, lastStopAt: 0, dUser: 0, dWork: 0, answers: [], toolsSince: 0, batchStart: 0, judgeTimer: null, stopData: null,
-    historySid: resumeArg ? resume.sid : "",
+    historySid: resumeSid,
     createdAt: Date.now(), lastActivity: Date.now(), pty: term, buf: [], bufLen: 0,
   };
-  if (resumeArg && resume.emoji) Object.assign(s, { emoji: resume.emoji, title: resume.title || "", named: true });
+  if (resumeSid && resume.emoji) Object.assign(s, { emoji: resume.emoji, title: resume.title || "", named: true });
   s.tag = (resume && resume.tag) || "";
   sessions.set(id, s);
   term.onData((d) => {
@@ -253,21 +288,27 @@ function closeSession(id) {
   setTimeout(() => { if (sessions.has(id)) { killPty(s, "SIGKILL"); sessions.delete(id); broadcastState(); } }, 1500);
 }
 
-// ---------- background Haiku calls (through the user's own Claude Code login)
-let haikuRuns = 0; // shown in the settings footer
-// a minimal system prompt replaces Claude Code's default one (~3,000 tokens per call, useless here: no tools, one-shot answer)
-const HAIKU_ARGS = ["--no-session-persistence", "--setting-sources", "local", "--strict-mcp-config", "--tools", "", "--disable-slash-commands",
-  "--system-prompt", "You are a precise classifier. Follow the instructions in the user message and output only what it asks for."];
-function runHaiku(prompt, model = "haiku", effort, timeout = 90000) {
-  haikuRuns++;
+// ---------- background calls to a small model (through the user's own login): Haiku with Claude Code, its counterpart with Codex
+let lightRuns = 0; // shown in the settings footer
+// a minimal system prompt replaces the CLI's default one (thousands of tokens per call, useless here: no tools, one-shot answer)
+const LIGHT_SYSTEM = "You are a precise classifier. Follow the instructions in the user message and output only what it asks for.";
+const CLAUDE_LIGHT_ARGS = ["-p", "--model", "haiku", "--no-session-persistence", "--setting-sources", "local", "--strict-mcp-config", "--tools", "", "--disable-slash-commands", "--system-prompt", LIGHT_SYSTEM];
+const LIGHT_FILE = path.join(DATA, "codex-instructions.md");
+async function runLight(prompt, provider, timeout = 90000) {
+  if (provider === "codex") await env.codexReady;
+  if (!canRun(provider) || (provider === "codex" && !env.codexInfo)) return "";
+  lightRuns++;
+  let args = CLAUDE_LIGHT_ARGS;
+  if (provider === "codex") { fs.writeFileSync(LIGHT_FILE, LIGHT_SYSTEM + "\n"); args = codex.oneShotArgs(env.codexInfo, LIGHT_FILE); }
+  const l = codex.launcher(env[provider]);
   return new Promise((resolve) => {
-    if (!env.claude) return resolve("");
-    const p = spawn(env.claude, ["-p", "--model", model, ...(effort ? ["--effort", effort] : []), ...HAIKU_ARGS],
-      { cwd: os.tmpdir(), env: cleanEnv({ SHOAL_INTERNAL: "1" }), windowsHide: true });
-    let out = "";
-    const timer = setTimeout(() => p.kill(), timeout);
+    const p = spawn(l.file, [...l.pre, ...args], { cwd: os.tmpdir(), env: toolEnv(l.env), windowsHide: true });
+    let out = "", err = "";
+    const timer = setTimeout(() => codex.killTree(p), timeout);
     p.stdout.on("data", (d) => (out += d));
-    p.on("close", () => { clearTimeout(timer); resolve(out); });
+    p.stderr.on("data", (d) => (err = (err + d).slice(-2000)));
+    p.stdin.on("error", () => {});
+    p.on("close", (code) => { clearTimeout(timer); if (code) console.error(`Shoal: background ${provider} call failed (${code}): ${err.trim().split("\n").pop()?.slice(0, 200) || ""}`); resolve(out); });
     p.on("error", () => { clearTimeout(timer); resolve(""); });
     p.stdin.end(prompt);
   });
@@ -277,21 +318,21 @@ function runHaiku(prompt, model = "haiku", effort, timeout = 90000) {
 function usedEmojis(exceptId) {
   return new Set([...sessions.values()].filter((x) => x.id !== exceptId && x.emoji).map((x) => norm(x.emoji)));
 }
-// tags Haiku may pick from (only the user's own tags; never invents one)
+// tags the small model may pick from (only the user's own tags; never invents one)
 const tagChoices = () => (settings.autoTag ? settings.tags : []);
 const tagByName = (name) => { const n = String(name || "").trim().toLowerCase().replace(/^["'\s]+|["'\s]+$/g, ""); return n && n !== "-" ? settings.tags.find((t) => t.name.toLowerCase() === n) : null; };
 const TAG_RULE = (tags) => `- TAG: the ONE tag below that clearly fits this conversation, copied exactly; or - if none clearly fits (do not guess, never invent a tag)\n  Tags: ${tags.map((t) => t.name).join(" / ")}\n`;
-async function askName(text, avoid, { title = true } = {}) {
+async function askName(text, avoid, provider, { title = true } = {}) {
   const tags = tagChoices();
   if (!title && !tags.length) return {};
-  const out = await runHaiku(
+  const out = await runLight(
     "You label a work conversation so it can be recognised at a glance.\n" +
     `Answer with ONE line, exactly in this format: ${title ? "EMOJI|Title" : "X|-"}${tags.length ? "|TAG" : ""}\n` +
     (title ? "- EMOJI: a single emoji, the most evocative of the topic\n" +
       `- Title: 2 to 4 words in ${outLang()}, no final punctuation\n` +
       (avoid.size ? `- FORBIDDEN emojis (already used by other conversations): ${[...avoid].join(" ")}\n` : "") : "") +
     (tags.length ? TAG_RULE(tags) : "") +
-    "No other text.\n\nFirst message of the conversation:\n" + text, "haiku", undefined, 45000);
+    "No other text.\n\nFirst message of the conversation:\n" + text, provider, 45000);
   const line = out.split("\n").reverse().find((l) => l.includes("|")) || "";
   const parts = line.split("|");
   const tag = tags.length ? tagByName(parts.length > 2 ? parts[parts.length - 1] : "") : null;
@@ -299,8 +340,8 @@ async function askName(text, avoid, { title = true } = {}) {
 }
 async function nameSession(s, gen, prompt) {
   const text = prompt.replace(/\s+/g, " ").trim().slice(0, 600);
-  let { emoji, title, tag } = await askName(text, usedEmojis(s.id));
-  if (emoji && usedEmojis(s.id).has(norm(emoji))) ({ emoji } = await askName(text, usedEmojis(s.id)));
+  let { emoji, title, tag } = await askName(text, usedEmojis(s.id), s.provider);
+  if (emoji && usedEmojis(s.id).has(norm(emoji))) ({ emoji } = await askName(text, usedEmojis(s.id), s.provider));
   if (!sessions.has(s.id) || s.gen !== gen) return;
   applyAutoTag(s, tag);
   if (s.named) return broadcastState(); // renamed by hand in the meantime
@@ -318,9 +359,17 @@ function applyAutoTag(s, tag) {
   if (it && !it.tag) { it.tag = tag; writeJSON("history.json", history); }
 }
 
-// ---------- Claude Code hooks -> conversation state
+// ---------- Claude Code / Codex hooks -> conversation state
 function onHook(s, event, data) {
   s.lastActivity = Date.now();
+  if (data.transcript_path) s.transcript = data.transcript_path;
+  if (s.provider === "codex") {
+    if (data.model) s.model = codex.modelName(data.model);
+    // Codex tells about a new conversation (/new, /fork) by its id: the resumed one is over
+    if (event === "start" && data.source !== "compact" && s.historySid && data.session_id !== s.historySid) { s.historySid = ""; if (data.source === "resume") data.source = "startup"; }
+    if (event === "tool") s.toolsSince++;
+    if (event === "tool" || event === "stop") readCodexUsage(s, event === "stop" ? 600 : 0);
+  }
   if (event === "start") {
     if (data.session_id) s.claudeSession = data.session_id;
     s.ready = true; // Claude Code is up (folder trusted): a prompt can be pasted
@@ -341,11 +390,11 @@ function onHook(s, event, data) {
     if (p && !p.startsWith("/")) { s.pending.push(p.replace(/\s+/g, " ").slice(0, 400)); s.pending = s.pending.slice(-12); }
     if (!s.named && s.naming !== s.gen && p && !p.startsWith("/")) {
       s.naming = s.gen;
-      if (settings.autoName && env.claude) nameSession(s, s.gen, p);
-      else { // without Haiku: the first words of the message + a free emoji
+      if (settings.autoName && canRun(s.provider)) nameSession(s, s.gen, p);
+      else { // without the small model: the first words of the message + a free emoji
         const taken = usedEmojis(s.id);
         Object.assign(s, { emoji: SPARE.find((e) => !taken.has(norm(e))) || "💬", title: p.replace(/\s+/g, " ").slice(0, 34), named: true });
-        if (env.claude && tagChoices().length && !s.tag) { const gen = s.gen; askName(p.slice(0, 600), new Set(), { title: false }).then(({ tag }) => { if (sessions.has(s.id) && s.gen === gen) { applyAutoTag(s, tag); broadcastState(); } }); }
+        if (canRun(s.provider) && tagChoices().length && !s.tag) { const gen = s.gen; askName(p.slice(0, 600), new Set(), s.provider, { title: false }).then(({ tag }) => { if (sessions.has(s.id) && s.gen === gen) { applyAutoTag(s, tag); broadcastState(); } }); }
       }
     }
   } else if (event === "pretool") {
@@ -360,10 +409,18 @@ function onHook(s, event, data) {
     s.state = "done"; s.unread = true; s.waitKind = ""; s.permission = null;
     if (s.lastPromptAt) s.dWork += Date.now() - s.lastPromptAt;
     s.lastStopAt = Date.now();
-    if (settings.productivity && env.claude) scheduleJudge(s, data);
+    if (settings.productivity && canRun(s.provider)) scheduleJudge(s, data);
     else s.pending = [];
     remember(s);
     broadcast({ t: "alert", id: s.id, kind: "done" });
+  } else if (event === "permission") { // Codex: the request comes with its details
+    s.state = "waiting"; s.unread = true; s.waitKind = "permission";
+    s.permission = { tool: data.tool_name || "", detail: data.detail || "", message: "" };
+    broadcast({ t: "alert", id: s.id, kind: "waiting" });
+  } else if (event === "interrupt") { // Codex: stopped with Escape (no "stop" event then)
+    s.state = "idle"; s.unread = false; s.waitKind = ""; s.permission = null;
+    if (s.lastPromptAt) s.dWork += Date.now() - s.lastPromptAt;
+    s.lastStopAt = Date.now();
   } else if (event === "notify") {
     const type = data.notification_type || "";
     if (type === "auth_success" || (type === "idle_prompt" && s.state === "done")) return broadcastState();
@@ -388,6 +445,19 @@ function readFrom(file, from) {
   } finally { fs.closeSync(fd); }
 }
 const readTail = (file, bytes) => { const st = fs.statSync(file); return readFrom(file, st.size - bytes).text.replace(/^[^\n]*\n/, ""); };
+
+// Codex has no status line: context and limits are read at the end of the transcript (at most every 10 s while it works)
+function readCodexUsage(s, delay) {
+  if (!s.transcript || (!delay && Date.now() - (s.usageAt || 0) < 10e3)) return;
+  s.usageAt = Date.now();
+  setTimeout(() => {
+    let u = null; try { u = codex.readUsage(readTail(s.transcript, 300_000)); } catch {}
+    if (!u) return;
+    if (u.ctx != null) s.ctx = u.ctx;
+    if (u.limits) mergeUsage("codex", u.limits);
+    broadcastState();
+  }, delay);
+}
 
 function lastAssistantText(data) {
   if (data.last_assistant_message) return String(data.last_assistant_message);
@@ -428,7 +498,14 @@ function measureTurn(s, data) {
     const same = s.tPath === data.transcript_path && s.tOff;
     const { text, size } = same ? readFrom(data.transcript_path, s.tOff) : { text: readTail(data.transcript_path, 400_000), size: fs.statSync(data.transcript_path).size };
     s.tPath = data.transcript_path; s.tOff = size;
-    for (const l of text.split("\n")) {
+    const isMail = (name) => /(create_draft|send_message|send_email|reply|update_draft|forward)/i.test(name) && /mail/i.test(name);
+    const viaShell = (cmd) => /<<\s*'?EOF|cat\s*>|python3?\s+-|sed\s+-i|\btee\b|Set-Content|Out-File|>\s*[\w~./-]+\.(m?[jt]sx?|py|css|html?|sh|json)/.test(String(cmd || ""));
+    if (s.provider === "codex") codex.readWork(text, {
+      onFile: (f, lines) => { if (CODE_EXT.test(f)) { m.code += lines.length; m.files.add(path.basename(f)); } else if (/\.(md|txt|docx?)$/i.test(f)) m.doc += words(lines.join("\n")); },
+      onShell: (cmd) => { if (viaShell(cmd)) m.shell++; },
+      onTool: (name, i) => { if (isMail(name)) m.mails.push(words(i.body || i.htmlBody || i.text)); },
+    });
+    else for (const l of text.split("\n")) {
       let e; try { e = JSON.parse(l); } catch { continue; }
       if (e.type !== "assistant") continue;
       for (const c of e.message?.content || []) {
@@ -440,9 +517,9 @@ function measureTurn(s, data) {
         else if (c.name === "Edit") n = changed(i.old_string, i.new_string);
         else if (c.name === "MultiEdit") n = (i.edits || []).reduce((k, ed) => k + changed(ed.old_string, ed.new_string), 0);
         if (n) { if (CODE_EXT.test(f)) { m.code += n; m.files.add(path.basename(f)); } else if (/\.(md|txt|docx?)$/i.test(f)) m.doc += words(i.content || i.new_string); }
-        if (/(create_draft|send_message|send_email|reply|update_draft|forward)/i.test(c.name) && /mail/i.test(c.name)) m.mails.push(words(i.body || i.htmlBody || i.text));
+        if (isMail(c.name)) m.mails.push(words(i.body || i.htmlBody || i.text));
         // code written through the shell (heredoc, python/sed edits) cannot be counted: the line count is then unknown
-        if (c.name === "Bash" && /<<\s*'?EOF|cat\s*>|python3?\s+-|sed\s+-i|\btee\b|>\s*[\w~./-]+\.(m?[jt]sx?|py|css|html?|sh|json)/.test(String(i.command || ""))) m.shell++;
+        if (c.name === "Bash" && viaShell(i.command)) m.shell++;
       }
     }
   } catch {}
@@ -455,7 +532,7 @@ function measureTurn(s, data) {
   return parts.length ? parts.join("; ") : "no code, email or document written";
 }
 
-// one Haiku evaluation at a time: each call starts a `claude` process (~200 MB for a few seconds),
+// one evaluation at a time: each call starts a `claude` or `codex` process (~200 MB for a few seconds),
 // so 3 conversations finishing together no longer start 3 in parallel
 let judging = Promise.resolve(), judgeQueued = 0;
 function queueJudge(s, data) {
@@ -463,7 +540,7 @@ function queueJudge(s, data) {
   judging = judging.then(() => judgeTurn(s, data)).catch(() => {}).finally(() => { judgeQueued--; broadcastState(); });
 }
 
-// Exchanges are evaluated IN BATCHES, not after every reply: one Haiku call once the conversation has been quiet
+// Exchanges are evaluated IN BATCHES, not after every reply: one small-model call once the conversation has been quiet
 // for JUDGE_IDLE (the user reads, tests, or moved to another conversation), or right away when the batch gets big.
 // Batches with no tool use and a short answer (a quick question) never trigger a call on their own: they are merged
 // into the next real batch. The "Refresh" button and closing a conversation flush the batch at once.
@@ -487,8 +564,8 @@ function flushJudge(s, { force = false, closing = false } = {}) {
   return true;
 }
 function refreshTasks() {
-  if (!settings.productivity || !env.claude) return;
-  for (const s of sessions.values()) flushJudge(s, { force: true });
+  if (!settings.productivity) return;
+  for (const s of sessions.values()) if (canRun(s.provider)) flushJudge(s, { force: true });
 }
 
 async function judgeTurn(s, data) {
@@ -529,7 +606,7 @@ async function judgeBatch(s, data) {
     "Conversation title: " + (s.title || "?") + "\n" +
     "User requests since the last evaluation:\n- " + (asked.length ? asked.join("\n- ") : "(none)") +
     `\n\nFinal answer${nAnswers > 1 ? "s" : ""} of the assistant:\n` + answer;
-  const out = await runHaiku(prompt);
+  const out = await runLight(prompt, s.provider);
   let v = null;
   try { v = JSON.parse((out.match(/\{[\s\S]*\}/) || ["{}"])[0]); } catch {}
   if (!v) return;
@@ -580,8 +657,8 @@ function remember(s) {
   const it = history.items.find((h) => h.sid === sid);
   if (!it && s.prompts < 3) return;
   const now = new Date().toISOString();
-  if (it) Object.assign(it, { emoji: s.emoji, title: s.title, end: now, prompts: Math.max(it.prompts || 0, s.prompts), hidden: false, tag: s.tag || it.tag || "" });
-  else history.items.push({ sid, cwd: s.cwd, emoji: s.emoji, title: s.title, start: new Date(s.createdAt).toISOString(), end: now, prompts: s.prompts, tag: s.tag || "" });
+  if (it) Object.assign(it, { emoji: s.emoji, title: s.title, end: now, prompts: Math.max(it.prompts || 0, s.prompts), hidden: false, provider: s.provider, tag: s.tag || it.tag || "" });
+  else history.items.push({ sid, provider: s.provider, cwd: s.cwd, emoji: s.emoji, title: s.title, start: new Date(s.createdAt).toISOString(), end: now, prompts: s.prompts, tag: s.tag || "" });
   history.items.sort((a, b) => (b.end || "").localeCompare(a.end || ""));
   history.items = history.items.slice(0, 500);
   writeJSON("history.json", history);
@@ -591,7 +668,30 @@ function remember(s) {
 // Only local files are read. Title = the one Claude Code gives itself ("ai-title"), or the first message.
 const PROJECTS = path.join(process.env.CLAUDE_CONFIG_DIR || path.join(HOME, ".claude"), "projects");
 let importing = null;
-function importClaudeHistory(force = false) {
+async function readTranscript(p, size) {
+  // big transcripts: the beginning (first messages, folder) and the end (title, latest messages) are enough
+  if (size <= 8e6) return fs.promises.readFile(p, "utf8");
+  const fd = await fs.promises.open(p, "r");
+  try { const a = Buffer.alloc(2e6), b = Buffer.alloc(1e6); await fd.read(a, 0, a.length, 0); await fd.read(b, 0, b.length, size - b.length); return a.toString("utf8") + "\n" + b.toString("utf8"); }
+  finally { await fd.close(); }
+}
+const isTmp = (cwd, tmp) => cwd.startsWith(tmp) || cwd.startsWith(os.tmpdir()) || cwd.startsWith("/tmp") || cwd.startsWith("/private/");
+// same for the ones made with Codex ($CODEX_HOME/sessions)
+async function findCodexHistory(since, horizon, tmp, known) {
+  const files = [], found = [];
+  for await (const f of codex.listTranscripts(since, horizon)) if (!known.has(f.sid)) files.push(f);
+  files.sort((a, b) => b.st.mtimeMs - a.st.mtimeMs);
+  const names = files.length ? codex.threadNames() : null;
+  for (const { p, sid, st } of files.slice(0, 300)) {
+    try {
+      const t = codex.parseTranscript(await readTranscript(p, st.size));
+      if (!t || t.prompts < 2 || !t.cwd || isTmp(t.cwd, tmp)) continue;
+      found.push({ sid, provider: "codex", cwd: t.cwd, emoji: "", title: (names.get(sid) || t.first).slice(0, 48), start: t.start || new Date(st.birthtimeMs).toISOString(), end: new Date(st.mtimeMs).toISOString(), prompts: t.prompts, source: "codex", first: t.first.slice(0, 300) });
+    } catch {}
+  }
+  return found;
+}
+function importHistory(force = false) {
   if (importing) return importing;
   if (!settings.importHistory && !force) return Promise.resolve();
   importing = (async () => {
@@ -599,7 +699,7 @@ function importClaudeHistory(force = false) {
     const known = new Set(history.items.map((h) => h.sid));
     const found = [];
     let dirs = [];
-    try { dirs = await fs.promises.readdir(PROJECTS); } catch { return; }
+    try { dirs = await fs.promises.readdir(PROJECTS); } catch {}
     const files = [];
     for (const d of dirs) {
       let list = []; try { list = await fs.promises.readdir(path.join(PROJECTS, d)); } catch { continue; }
@@ -611,10 +711,7 @@ function importClaudeHistory(force = false) {
     files.sort((a, b) => b.st.mtimeMs - a.st.mtimeMs);
     for (const { p, sid, st } of files.slice(0, 300)) {
       try {
-        // big transcripts: the beginning (first messages, folder) and the end (title, latest messages) are enough
-        let text;
-        if (st.size <= 8e6) text = await fs.promises.readFile(p, "utf8");
-        else { const fd = await fs.promises.open(p, "r"); const a = Buffer.alloc(2e6), b = Buffer.alloc(1e6); await fd.read(a, 0, a.length, 0); await fd.read(b, 0, b.length, st.size - b.length); await fd.close(); text = a.toString("utf8") + "\n" + b.toString("utf8"); }
+        const text = await readTranscript(p, st.size);
         let cwd = "", first = "", aiTitle = "", prompts = 0, start = "";
         for (const l of text.split("\n")) {
           if (l.includes('"ai-title"')) { try { aiTitle = JSON.parse(l).aiTitle || aiTitle; } catch {} continue; }
@@ -627,19 +724,20 @@ function importClaudeHistory(force = false) {
           if (!cwd && e.cwd) cwd = e.cwd;
           if (!first) { first = txt.replace(/\s+/g, " ").trim(); start = e.timestamp || ""; }
         }
-        if (prompts < 2 || !cwd || cwd.startsWith(tmp) || cwd.startsWith(os.tmpdir()) || cwd.startsWith("/tmp") || cwd.startsWith("/private/")) continue;
-        found.push({ sid, cwd, emoji: "", title: (aiTitle || first).slice(0, 48), start: start || new Date(st.birthtimeMs).toISOString(), end: new Date(st.mtimeMs).toISOString(), prompts, source: "claude", first: first.slice(0, 300) });
+        if (prompts < 2 || !cwd || isTmp(cwd, tmp)) continue;
+        found.push({ sid, provider: "claude", cwd, emoji: "", title: (aiTitle || first).slice(0, 48), start: start || new Date(st.birthtimeMs).toISOString(), end: new Date(st.mtimeMs).toISOString(), prompts, source: "claude", first: first.slice(0, 300) });
       } catch {}
     }
-    // one Haiku call picks an emoji for each imported conversation (titles already exist)
-    if (found.length && settings.autoName && env.claude) {
+    found.push(...await findCodexHistory(force ? 0 : history.scannedCodexAt || 0, horizon, tmp, known));
+    // one small-model call picks an emoji for each imported conversation (titles already exist)
+    if (found.length && settings.autoName && canRun(settings.provider)) {
       for (let i = 0; i < found.length; i += 40) {
         const chunk = found.slice(i, i + 40);
         const tags = tagChoices();
-        const out = await runHaiku("For each numbered work conversation below, pick ONE evocative emoji" +
+        const out = await runLight("For each numbered work conversation below, pick ONE evocative emoji" +
           (tags.length ? ` and the ONE tag that clearly fits among: ${tags.map((t) => t.name).join(" / ")} (copied exactly), or "-" if none clearly fits (never invent a tag)` : "") +
           `. Answer ONLY with a JSON array, in the same order, of ${tags.length ? '["emoji", "tag or -"] pairs' : "emojis"}, nothing else.\n\n` +
-          chunk.map((f, k) => `${k + 1}. ${f.title} | ${f.first.slice(0, 160)}`).join("\n"), "haiku", undefined, 60000);
+          chunk.map((f, k) => `${k + 1}. ${f.title} | ${f.first.slice(0, 160)}`).join("\n"), settings.provider, 60000);
         let list = []; try { list = JSON.parse((out.match(/\[[\s\S]*\]/) || ["[]"])[0]); } catch {}
         chunk.forEach((f, k) => {
           const v = list[k], e = Array.isArray(v) ? v[0] : v;
@@ -651,12 +749,12 @@ function importClaudeHistory(force = false) {
     for (const f of found) { delete f.first; f.emoji ||= "💬"; if (!history.items.some((h) => h.sid === f.sid)) history.items.push(f); }
     history.items.sort((a, b) => (b.end || "").localeCompare(a.end || ""));
     history.items = history.items.slice(0, 500);
-    history.scannedAt = Date.now();
+    history.scannedAt = history.scannedCodexAt = Date.now();
     writeJSON("history.json", history);
   })().finally(() => { importing = null; broadcastState(); });
   return importing;
 }
-setInterval(() => importClaudeHistory(), 30 * 60e3).unref(); // conversations made in a plain terminal show up too
+setInterval(() => importHistory(), 30 * 60e3).unref(); // conversations made in a plain terminal show up too
 
 function resumeSession(sid) {
   const open = [...sessions.values()].find((x) => x.historySid === sid || x.claudeSession === sid);
@@ -702,40 +800,40 @@ function mergeWindow(cur, inc) {
   if ((inc.resets_at || 0) < (cur.resets_at || 0) - 60) return cur;                       // value from before the reset: ignored
   return { ...cur, used_percentage: Math.max(cur.used_percentage || 0, inc.used_percentage) };
 }
-function mergeUsage(rl) {
-  const before = usage?.seven_day;
+function mergeUsage(provider, rl) {
+  const cur = usage[provider], before = cur?.seven_day;
   const seven = mergeWindow(before, rl.seven_day);
-  usage = { five_hour: mergeWindow(usage?.five_hour, rl.five_hour), seven_day: seven, at: Date.now() };
+  usage[provider] = { five_hour: mergeWindow(cur?.five_hour, rl.five_hour), seven_day: seven, at: Date.now() };
   if (seven) {
-    if (usageDays.window !== seven.resets_at) usageDays = { window: seven.resets_at, days: {} };
-    const k = dayKey();
+    if (usageDays[provider].window !== seven.resets_at) usageDays[provider] = { window: seven.resets_at, days: {} };
+    const k = dayKey(), days = usageDays[provider].days;
     // first value ever seen (fresh install): today's usage is unknown, so the baseline is the current value, not 0
-    if (!usageDays.days[k]) usageDays.days[k] = { start: !before ? seven.used_percentage : before.resets_at === seven.resets_at ? before.used_percentage : 0 };
-    writeJSON("usage-days.json", usageDays);
+    if (!days[k]) days[k] = { start: !before ? seven.used_percentage : before.resets_at === seven.resets_at ? before.used_percentage : 0 };
+    writeJSON(usageFile("usage-days", provider), usageDays[provider]);
   }
-  writeJSON("usage.json", usage);
+  writeJSON(usageFile("usage", provider), usage[provider]);
 }
 // at startup: rebuild the current window from usage-log.csv (written by the status line)
 (function bootstrapUsage() {
   try {
-    const w = usage?.seven_day; if (!w?.resets_at) return;
+    const w = usage.claude?.seven_day; if (!w?.resets_at) return;
     const startWin = (w.resets_at - 7 * 86400) * 1000;
     const rows = fs.readFileSync(path.join(DATA, "usage-log.csv"), "utf8").trim().split("\n").slice(-5000).map((l) => l.split(","))
       .map(([d, , v]) => ({ t: Date.parse(d.replace(" ", "T")), v: Number(v) })).filter((r) => r.t >= startWin && Number.isFinite(r.v) && r.v > 0);
-    usage.seven_day = { ...w, used_percentage: Math.max(w.used_percentage || 0, ...rows.map((r) => r.v)) };
+    usage.claude.seven_day = { ...w, used_percentage: Math.max(w.used_percentage || 0, ...rows.map((r) => r.v)) };
     const today = new Date(); today.setHours(0, 0, 0, 0);
     const before = rows.filter((r) => r.t < today.getTime());
-    if (usageDays.window !== w.resets_at) usageDays = { window: w.resets_at, days: {} };
-    if (!usageDays.days[dayKey()]) usageDays.days[dayKey()] = { start: before.length ? Math.max(...before.map((r) => r.v)) : 0 };
-    writeJSON("usage.json", usage); writeJSON("usage-days.json", usageDays);
+    if (usageDays.claude.window !== w.resets_at) usageDays.claude = { window: w.resets_at, days: {} };
+    if (!usageDays.claude.days[dayKey()]) usageDays.claude.days[dayKey()] = { start: before.length ? Math.max(...before.map((r) => r.v)) : 0 };
+    writeJSON("usage.json", usage.claude); writeJSON("usage-days.json", usageDays.claude);
   } catch {}
 })();
 // daily goal = weekly goal / number of working days (or the value set in the settings)
 const autoDaily = () => Math.max(1, Math.round(settings.weeklyTarget / Math.max(1, settings.workdays.length)));
-function dailyUsage() {
-  const w = usage?.seven_day; if (!w) return null;
+function dailyUsage(provider) {
+  const w = usage[provider]?.seven_day, days = usageDays[provider]; if (!w) return null;
   const weekend = !settings.workdays.includes(new Date().getDay());
-  const start = usageDays.window === w.resets_at ? usageDays.days[dayKey()]?.start : undefined;
+  const start = days.window === w.resets_at ? days.days[dayKey()]?.start : undefined;
   return { today: start == null ? null : Math.max(0, Math.round(w.used_percentage - start)), target: settings.dailyTarget || autoDaily(),
     weekend, warnAt: settings.warnAt, weeklyTarget: settings.weeklyTarget };
 }
@@ -779,9 +877,11 @@ function stateParts() {
   const openSids = new Set([...sessions.values()].flatMap((x) => [x.historySid, x.claudeSession]).filter(Boolean));
   const p = {
     sessions: [...sessions.values()].sort((a, b) => a.num - b.num).map(publicSession),
-    usage, daily: dailyUsage(), recents, settings, autoDaily: autoDaily(), home: HOME, version: VERSION, update,
-    env: { checked: env.checked, claude: !!env.claude, python: !!env.python },
-    history: history.items.filter((h) => !h.hidden).map(({ sid, cwd, emoji, title, end, prompts, tag, source }) => ({ sid, cwd, emoji, title, end, prompts, tag, source, open: openSids.has(sid) })),
+    usage, daily: { claude: dailyUsage("claude"), codex: dailyUsage("codex") }, recents, settings, autoDaily: autoDaily(), home: HOME, version: VERSION, update,
+    env: { checked: env.checked, claude: !!env.claude, codex: !!env.codex, python: !!env.python,
+      codexReady: !!env.codexInfo, codexHooks: env.codexHooks, codexSignedIn: !!env.codexInfo?.signedIn, codexModels: (env.codexInfo?.models || []).map((m) => [m, codex.modelName(m)]),
+      light: { claude: "Haiku", codex: codex.modelName(env.codexInfo?.light) } },
+    history: history.items.filter((h) => !h.hidden).map(({ sid, provider, cwd, emoji, title, end, prompts, tag, source }) => ({ sid, provider: provider || "claude", cwd, emoji, title, end, prompts, tag, source, open: openSids.has(sid) })),
     weeks: settings.productivity ? allWeeks() : [],
     judging: judgeQueued,
   };
@@ -852,7 +952,7 @@ const server = http.createServer(async (req, res) => {
     if (url.pathname === "/hook" && s) onHook(s, b.event, b.data || {});
     if (url.pathname === "/usage") {
       if (s) { s.ctx = b.ctx ?? s.ctx; s.model = b.model || s.model; }
-      if (b.rate_limits && (b.rate_limits.seven_day || b.rate_limits.five_hour)) mergeUsage(b.rate_limits);
+      if (b.rate_limits && (b.rate_limits.seven_day || b.rate_limits.five_hour)) mergeUsage("claude", b.rate_limits);
       broadcastState();
     }
     res.writeHead(204).end(); return;
@@ -883,14 +983,14 @@ wss.on("connection", (ws) => {
   ws.send(joinParts(stateParts())); // full state for this new client
   for (const s of sessions.values()) ws.send(JSON.stringify({ t: "replay", id: s.id, data: s.buf.join("") }));
   ws.on("close", () => clients.delete(ws));
-  ws.on("message", (raw) => {
+  ws.on("message", async (raw) => {
     let m; try { m = JSON.parse(raw); } catch { return; }
     const s = sessions.get(m.id);
     if (m.t === "in" && s && typeof m.data === "string") s.pty.write(m.data);
     else if (m.t === "resize" && s && m.cols > 10 && m.rows > 4) { try { s.pty.resize(Math.min(m.cols, 1000), Math.min(m.rows, 500)); } catch {} }
-    else if (m.t === "new") { const n = createSession(typeof m.cwd === "string" ? m.cwd.replace(/^~(?=\/|$)/, HOME) : ""); ws.send(JSON.stringify({ t: "created", id: n.id })); }
+    else if (m.t === "new") { if (settings.provider === "codex") await env.codexReady; const n = createSession(typeof m.cwd === "string" ? m.cwd.replace(/^~(?=\/|$)/, HOME) : ""); ws.send(JSON.stringify({ t: "created", id: n.id })); }
     else if (m.t === "close") closeSession(m.id);
-    else if (m.t === "resume" && UUID.test(m.sid || "")) { const n = resumeSession(m.sid); if (n) ws.send(JSON.stringify({ t: "created", id: n.id })); }
+    else if (m.t === "resume" && UUID.test(m.sid || "")) { if (history.items.find((h) => h.sid === m.sid)?.provider === "codex") await env.codexReady; const n = resumeSession(m.sid); if (n) ws.send(JSON.stringify({ t: "created", id: n.id })); }
     else if (m.t === "forget") { const it = history.items.find((h) => h.sid === m.sid); if (it) { it.hidden = true; writeJSON("history.json", history); broadcastState(); } }
     else if (m.t === "answer" && s && s.state === "waiting" && s.waitKind === "permission") {
       s.pty.write(m.allow ? "\r" : "\x1b");          // Enter = "Yes" (default option), Escape = "No"
@@ -929,10 +1029,10 @@ wss.on("connection", (ws) => {
     else if (m.t === "sync" && s) ws.send(JSON.stringify({ t: "replay", id: s.id, data: s.buf.join("") })); // terminal left in the background for too long
     else if (m.t === "update") runUpdate();
     else if (m.t === "checkUpdate") checkUpdate();
-    else if (m.t === "recheck") findTools().then(() => { writeClaudeSettings(); broadcastState(); });
+    else if (m.t === "recheck") findTools().then(() => { writeClaudeSettings(); broadcastState(); prepareCodex(); });
     else if (m.t === "stats") {
       const mem = process.memoryUsage();
-      ws.send(JSON.stringify({ t: "stats", rss: mem.rss, buffers: [...sessions.values()].reduce((n, x) => n + x.bufLen, 0), uptime: process.uptime(), haiku: haikuRuns }));
+      ws.send(JSON.stringify({ t: "stats", rss: mem.rss, buffers: [...sessions.values()].reduce((n, x) => n + x.bufLen, 0), uptime: process.uptime(), light: lightRuns }));
     }
     else if (m.t === "tag") {
       // a tag on an open conversation and/or a history entry (kept on both, so it survives a resume)
@@ -944,16 +1044,16 @@ wss.on("connection", (ws) => {
       for (const x of sessions.values()) if (!s && sid && (x.historySid === sid || x.claudeSession === sid)) x.tag = tag;
       broadcastState();
     }
-    else if (m.t === "importHistory") importClaudeHistory(true).then(() => broadcastState());
+    else if (m.t === "importHistory") importHistory(true).then(() => broadcastState());
     else if (m.t === "seen" && s) { if (s.unread) { s.unread = false; broadcastState(); } }
     else if (m.t === "rename" && s) { if (m.title) s.title = String(m.title).slice(0, 40); if (m.emoji) s.emoji = String(m.emoji).slice(0, 8); s.named = true; broadcastState(); }
   });
 });
 
-// ---------- stopping: open conversations are noted so the next start resumes them (claude --resume)
+// ---------- stopping: open conversations are noted so the next start resumes them
 function saveOpen() {
   const open = [...sessions.values()].sort((a, b) => a.num - b.num)
-    .map((s) => ({ sid: s.historySid || s.claudeSession, cwd: s.cwd, emoji: s.emoji, title: s.title, tag: s.tag })).filter((r) => UUID.test(r.sid || ""));
+    .map((s) => ({ sid: s.historySid || s.claudeSession, provider: s.provider, cwd: s.cwd, emoji: s.emoji, title: s.title, tag: s.tag })).filter((r) => UUID.test(r.sid || ""));
   if (open.length) writeJSON("reopen.json", open);
 }
 function shutdown() {
@@ -976,13 +1076,18 @@ server.listen(PORT, HOST, async () => {
   console.log(`Shoal ${VERSION} on http://${HOST}:${PORT} (data: ${DATA})`);
   await findTools();
   writeClaudeSettings();
+  prepareCodex();
+  // first launch on a computer that only has Codex: use it
+  if (!env.claude && env.codex && !readJSON("settings.json", {}).provider) { settings.provider = "codex"; writeJSON("settings.json", settings); }
   broadcastState();
   checkUpdate(); setInterval(checkUpdate, 12 * 3600_000).unref();
   // restart: reopen the conversations that were open (see saveOpen)
   const reopen = (readJSON("reopen.json", []) || []).filter((r) => UUID.test(r.sid || ""));
   try { fs.unlinkSync(path.join(DATA, "reopen.json")); } catch {}
-  if (!env.claude) return; // nothing can run yet: the UI explains what to install
-  importClaudeHistory();
-  if (reopen.length) { for (const r of reopen) createSession(r.cwd, r); return; }
+  if (settings.provider === "codex" || reopen.some((r) => r.provider === "codex")) await env.codexReady;
+  importHistory();
+  const usable = reopen.filter((r) => canRun(r.provider || "claude"));
+  if (usable.length) { for (const r of usable) createSession(r.cwd, r); return; }
+  if (!canRun(settings.provider)) return; // nothing can run yet: the UI explains what to install
   createSession(process.env.SHOAL_CWD);
 });

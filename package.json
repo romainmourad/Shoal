@@ -1,15 +1,17 @@
 {
   "name": "shoal",
   "productName": "Shoal",
-  "version": "1.1.3",
-  "description": "A desktop workspace for running several Claude Code conversations side by side.",
+  "version": "1.2.0",
+  "description": "A desktop workspace for running several Claude Code or Codex conversations side by side.",
   "license": "MIT",
   "private": true,
   "main": "src/main.js",
   "scripts": {
     "start": "electron .",
     "server": "node src/server/server.mjs",
-    "check": "node --check src/main.js && node --check src/preload.js && node --check src/server/server.mjs && node --check src/web/app.js && python3 -m py_compile src/hooks/hook.py src/hooks/statusline.py",
+    "check": "node --check src/main.js && node --check src/preload.js && node --check src/server/server.mjs && node --check src/server/codex.mjs && node --check src/server/trust.mjs && node --check src/web/app.js && python3 -m py_compile src/hooks/hook.py src/hooks/statusline.py && npm test",
+    "test": "node scripts/unit.mjs && npm run test:codex",
+    "test:codex": "npm exec --yes --package=@openai/codex@0.180.0 -- node scripts/codex-smoke.mjs",
     "dist": "bash scripts/build-mac.sh",
     "dist:mac": "bash scripts/build-mac.sh",
     "dist:win": "node scripts/build-win.mjs"

@@ -1,10 +1,10 @@
-"""Shoal: forwards a Claude Code hook event to the local Shoal server.
+"""Shoal: forwards a Claude Code or Codex hook event to the local Shoal server.
 
-Usage: python3 hook.py <start|prompt|pretool|tool|stop|notify>   (hook JSON on stdin)
+Usage: python3 hook.py <start|prompt|pretool|permission|tool|stop|interrupt|notify>   (hook JSON on stdin)
 
 Claude Code waits for this script twice per tool call (PreToolUse + PostToolUse), so it is kept
 as small as possible: run with -S semantics (no site import needed), no urllib, a raw HTTP request
-over a socket. Does nothing outside Shoal, or inside Shoal's own background Haiku calls.
+over a socket. Does nothing outside Shoal, or inside Shoal's own background calls.
 """
 import json
 import os
@@ -24,12 +24,14 @@ else:
         data = json.load(sys.stdin)
     except Exception:
         data = {}
-    if event == "pretool":
+    if event in ("pretool", "permission"):  # "permission" is Codex's own event
         # only what is needed to show a pending permission: tool name + the gist of the request
-        ti = data.get("tool_input") or {}
+        ti = data.get("tool_input")
+        ti = ti if isinstance(ti, dict) else {}
         detail = (ti.get("command") or ti.get("file_path") or ti.get("url") or ti.get("path")
                   or ti.get("pattern") or ti.get("description") or "")
-        data = {"tool_name": data.get("tool_name", ""), "detail": " ".join(str(detail).split())[:200]}
+        data = {"tool_name": data.get("tool_name", ""), "detail": " ".join(str(detail).split())[:200],
+                "model": data.get("model") if event == "permission" else None}
 
 try:
     body = json.dumps({"id": sid, "event": event, "data": data}).encode()
