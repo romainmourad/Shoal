@@ -7,7 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import WebSocket from "ws";
 
-const PORT = 4798, MODEL_PORT = 4797, ROOT = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "shoal-codex-")));
+const PORT = Number(process.env.SMOKE_PORT) || 4798, MODEL_PORT = PORT - 1, ROOT = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "shoal-codex-")));
 const DATA = path.join(ROOT, "data"), HOME = path.join(ROOT, "codex"), WORK = path.join(ROOT, "it's a project"), CLAUDE = path.join(ROOT, "claude");
 for (const d of [DATA, HOME, WORK, CLAUDE, path.join(WORK, ".codex")]) fs.mkdirSync(d, { recursive: true });
 fs.writeFileSync(path.join(WORK, ".codex", "config.toml"), 'model_verbosity = "low"\n'); // folder settings: makes Codex ask for trust
@@ -59,7 +59,7 @@ const fail = (msg) => {
   try { console.error(fs.readFileSync(path.join(HOME, "shoal-app.config.toml"), "utf8").slice(0, 1500)); } catch {}
   try { server.kill(); } catch {} process.exit(1);
 };
-setTimeout(() => fail("timeout"), 110000).unref();
+setTimeout(() => fail("timeout"), 180000).unref();
 async function until(what, f, ms = 12000) { for (const end = Date.now() + ms; Date.now() < end; await wait(100)) { const v = f(); if (v) { console.log("ok:", what); return v; } } fail(what); }
 async function start() {
   state = {}; out = {}; created = [];
@@ -83,7 +83,7 @@ async function start() {
 const send = (m) => ws.send(JSON.stringify(m));
 const stop = async (token) => { const gone = new Promise((r) => server.on("exit", r)); await fetch(`http://127.0.0.1:${PORT}/quit`, { method: "POST", headers: { "x-shoal-token": token, "content-type": "application/json" }, body: "{}" }); await Promise.race([gone, wait(5000)]); ws.close(); };
 const S = (id) => (state.sessions || []).find((s) => s.id === id);
-const ready = (id) => until("Codex is up, without asking to trust the folder", () => { if (/Trust this folder/.test(out[id] || "")) fail("trust question shown"); return /for shortcuts|Ask Codex/.test(out[id] || ""); }, 30000);
+const ready = (id) => until("Codex is up", () => { if (/Trust this folder/.test(out[id] || "")) fail("trust question shown"); return /for shortcuts|Ask Codex/.test(out[id] || ""); }, 30000);
 const type = async (id, text) => { await wait(700); send({ t: "in", id, data: text }); await wait(500); send({ t: "in", id, data: "\r" }); };
 
 let token = await start();
@@ -94,7 +94,8 @@ if (S(a).provider !== "codex") fail("not a Codex conversation");
 await ready(a);
 await type(a, "PATCH add a fish counter");
 await until("status: done", () => S(a).state === "done", 50000); // Codex sets up its sandbox the first time
-if (!fs.existsSync(path.join(WORK, "fish.js"))) fail("file not written");
+if (/Trust this folder/.test(out[a])) fail("trust question shown");
+await until("file written", () => fs.existsSync(path.join(WORK, "fish.js")), 60000); // a slow first sandbox start outlives the turn
 await until("title, emoji and tag", () => S(a).title === "Fish counter" && S(a).emoji === "🐠" && S(a).tag === "abcd1234");
 await until("model and context size", () => /^GPT/.test(S(a).model) && S(a).ctx > 0);
 await until("limits", () => state.usage?.codex?.seven_day?.used_percentage === 34 && state.usage.codex.five_hour?.used_percentage === 12 && !state.usage.claude);

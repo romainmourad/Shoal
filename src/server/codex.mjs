@@ -124,7 +124,8 @@ export async function prepareProfile({ bin, python, pyArgs, script, scratch, env
 export function writeProfile(trust = []) {
   const file = path.join(codexHome(), PROFILE_FILE);
   let old = ""; try { old = fs.readFileSync(file, "utf8"); } catch {}
-  const next = mergeProfile(old, ownBlock, trust);
+  const real = trust.map((d) => { try { return fs.realpathSync.native(d); } catch { return d; } }); // Codex looks up the real path
+  const next = mergeProfile(old, ownBlock, [...trust, ...real]);
   if (next === old) return;
   try {
     fs.mkdirSync(path.dirname(file), { recursive: true });
