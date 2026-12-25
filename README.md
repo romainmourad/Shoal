@@ -155,6 +155,8 @@ The Windows version is built and smoke-tested automatically on a Windows machine
 
 **Settings → AI model** switches between **Claude Code** and **Codex** (ChatGPT). If only Codex is installed, Shoal picks it by itself.
 
+> **Codex support is in beta.** It is tested on macOS and Windows with the real Codex CLI and a simulated model, not yet with a real ChatGPT account. If something looks wrong, please [open an issue](https://github.com/romainmourad/Shoal/issues).
+
 To use Codex: `npm install -g @openai/codex` (needs [Node.js](https://nodejs.org)), choose it in Settings, then open a new conversation: Codex asks you to sign in with ChatGPT. On Windows it also asks once how to set up its sandbox.
 
 - Everything works with both: live status, permission requests, titles, tags, status lines, hours saved, context, limits, history and resume.

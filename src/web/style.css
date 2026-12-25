@@ -361,6 +361,11 @@ button.t-h.adjusted::after { content: " ✎"; font-size: 10px; color: var(--mute
 
 .s-input { background: var(--raised); border: 1px solid var(--border-strong); border-radius: 8px; color: var(--text); padding: 6px 9px; font: inherit; font-size: 13px; outline: none; }
 /* AI provider, shown on conversations that don't use the one picked in the settings */
+#switchBack { z-index: 120; }
+.ask { width: min(440px, 100%); background: var(--pop); border: 1px solid var(--border-strong); border-radius: 16px; padding: 22px; box-shadow: 0 30px 70px -20px rgba(0,0,0,0.8); }
+.ask h2 { margin: 0 0 10px; font-size: 17px; }
+.ask p { margin: 0 0 8px; font-size: 13.5px; line-height: 1.5; color: var(--text-2); }
+.ask-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 18px; }
 .ai-chip { font-size: 11px; line-height: 16px; color: var(--text-2); border: 1px solid var(--border-strong); border-radius: 6px; padding: 0 5px; margin-right: 5px; }
 .s-info { font-size: 13px; color: var(--text-2); }
 .s-input:focus { border-color: var(--accent); }

@@ -225,9 +225,9 @@ function modePrefix(modes) { // alternate screen first (it switches buffers), th
 function createSession(cwd, resume, model, { remember = true } = {}) {
   // a resumed conversation goes back to the CLI it was made with (entries from before Codex support have no provider)
   const provider = resume ? resume.provider || "claude" : settings.provider;
-  if (!model && !resume) model = provider === "codex" ? settings.codexModel : settings.defaultModel;
+  if (!model && !resume?.sid) model = provider === "codex" ? settings.codexModel : settings.defaultModel;
   cwd = cwd && fs.existsSync(cwd) ? cwd : defaultFolder();
-  if (!resume && path.resolve(cwd) === HOME) cwd = defaultFolder(); // a resumed conversation stays in its own folder
+  if (!resume?.sid && path.resolve(cwd) === HOME) cwd = defaultFolder(); // a resumed conversation stays in its own folder
   const resumeSid = resume && UUID.test(resume.sid) ? resume.sid : "";
   const id = crypto.randomBytes(6).toString("hex");
   const num = ++counter;
@@ -1062,6 +1062,13 @@ function saveOpen() {
     .map((s) => ({ sid: s.historySid || s.claudeSession, provider: s.provider, cwd: s.cwd, emoji: s.emoji, title: s.title, tag: s.tag })).filter((r) => UUID.test(r.sid || ""));
   if (open.length) writeJSON("reopen.json", open);
 }
+// a conversation closed before its first message was never saved by its CLI: resuming it would fail
+function wasSaved({ sid, provider }) {
+  try {
+    if (provider === "codex") return fs.readdirSync(path.join(codex.codexHome(), "sessions"), { recursive: true }).some((f) => String(f).includes(sid));
+    return fs.readdirSync(PROJECTS).some((d) => fs.existsSync(path.join(PROJECTS, d, sid + ".jsonl")));
+  } catch { return false; }
+}
 function shutdown() {
   try { saveOpen(); } catch {}
   for (const s of sessions.values()) killPty(s, "SIGHUP");
@@ -1093,7 +1100,7 @@ server.listen(PORT, HOST, async () => {
   if (settings.provider === "codex" || reopen.some((r) => r.provider === "codex")) await env.codexReady;
   importHistory();
   const usable = reopen.filter((r) => canRun(r.provider || "claude"));
-  if (usable.length) { for (const r of usable) createSession(r.cwd, r); return; }
+  if (usable.length) { for (const r of usable) createSession(r.cwd, wasSaved(r) ? r : { provider: r.provider, tag: r.tag }); return; }
   if (!canRun(settings.provider)) return; // nothing can run yet: the UI explains what to install
   createSession(process.env.SHOAL_CWD);
 });

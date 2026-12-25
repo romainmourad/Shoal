@@ -1003,6 +1003,7 @@ function providerDesc() {
   if (!envInfo[provider()]) return L(`${CLI()} is not installed on this computer`, `${CLI()} n'est pas installé sur cet ordinateur`);
   if (provider() === "codex" && !envInfo.codexReady) return L("Connecting to Codex…", "Connexion à Codex…");
   if (provider() === "codex" && !envInfo.codexSignedIn) return L("Not signed in yet: open a new conversation, Codex asks you to sign in with ChatGPT", "Pas encore connecté : ouvre une nouvelle conversation, Codex te propose de te connecter avec ChatGPT");
+  if (provider() === "codex") return next + L(". Codex support is in beta: please report problems on GitHub", ". Codex est en bêta : signale les problèmes sur GitHub");
   return next;
 }
 const SETTINGS_UI = () => [
@@ -1020,7 +1021,7 @@ const SETTINGS_UI = () => [
       desc: L(`Otherwise quitting Shoal${IS_MAC ? " (⌘Q)" : ""} stops them; they are resumed at the next launch`, `Sinon quitter Shoal${IS_MAC ? " (⌘Q)" : ""} les arrête ; elles sont reprises au lancement suivant`) },
   ] },
   { id: "ai", title: L("AI model", "Modèle d'IA"), rows: [
-    { key: "provider", type: "seg", label: L("AI used", "IA utilisée"), desc: providerDesc, options: [["claude", "Claude Code"], ["codex", "Codex (ChatGPT)"]] },
+    { key: "provider", type: "seg", label: L("AI used", "IA utilisée"), desc: providerDesc, options: [["claude", "Claude Code"], ["codex", L("Codex (ChatGPT) · beta", "Codex (ChatGPT) · bêta")]] },
     provider() === "codex"
       ? { key: "codexModel", type: "select", label: L("Model", "Modèle"), desc: L("For new conversations (a resumed one keeps its own)", "Pour les nouvelles conversations (une reprise garde le sien)"),
           options: [["", L("Codex setting", "Réglage de Codex")], ...(envInfo?.codexModels || []), ...(settings.codexModel && !(envInfo?.codexModels || []).some(([m]) => m === settings.codexModel) ? [[settings.codexModel, settings.codexModel]] : [])] }
@@ -1157,6 +1158,7 @@ $("#setBody").addEventListener("click", (e) => {
   } else {
     const r = SETTINGS_UI().flatMap((x) => x.rows).find((x) => x.key === k);
     const val = r.options.find(([v]) => String(v) === b.dataset.v)[0];
+    if (k === "provider") { askSwitch(val); return; }
     saveSetting({ [k]: val });
   }
 });
@@ -1175,6 +1177,27 @@ $("#setBody").addEventListener("keydown", (e) => {
   }
   if (e.key === "Enter" && e.target.tagName === "INPUT") e.target.blur();
 });
+
+// changing the AI: says what happens to the open conversations (nothing to say when none is concerned)
+let switchTo = "";
+function askSwitch(to) {
+  if (to === provider()) return;
+  const n = sessions.filter((s) => s.provider !== to).length;
+  if (!n) { saveSetting({ provider: to }); return; }
+  const name = to === "codex" ? "ChatGPT (Codex)" : "Claude", old = to === "codex" ? "Claude" : "ChatGPT (Codex)", acc = to === "codex" ? "Claude" : "ChatGPT";
+  switchTo = to;
+  $("#switchBack").innerHTML = `<div class="ask" role="alertdialog" aria-modal="true" aria-labelledby="askTitle"><h2 id="askTitle">${L(`Switch to ${name}?`, `Passer à ${name} ?`)}</h2>
+    <p>${L(`Your new conversations will use ${name}.`, `Tes nouvelles conversations utiliseront ${name}.`)}</p>
+    <p>${n > 1 ? L(`Your ${n} open conversations continue with ${old}, as long as your ${acc} account stays active.`, `Tes ${n} conversations ouvertes continuent avec ${old}, tant que ton compte ${acc} reste actif.`)
+      : L(`Your open conversation continues with ${old}, as long as your ${acc} account stays active.`, `Ta conversation ouverte continue avec ${old}, tant que ton compte ${acc} reste actif.`)}</p>
+    ${envInfo?.checked && !envInfo[to] ? `<p>${L(`${CLI_NAME[to]} is not installed yet: Shoal will show you how.`, `${CLI_NAME[to]} n'est pas encore installé : Shoal t'indiquera comment faire.`)}</p>` : ""}
+    <div class="ask-actions"><button class="btn btn-ghost" data-sw="no">${L("Cancel", "Annuler")}</button><button class="btn btn-primary" data-sw="yes">${L(`Switch to ${AI_NAME[to] === "Codex" ? "ChatGPT" : "Claude"}`, `Passer à ${AI_NAME[to] === "Codex" ? "ChatGPT" : "Claude"}`)}</button></div></div>`;
+  $("#switchBack").hidden = false;
+  $('#switchBack [data-sw="yes"]').focus();
+}
+function endSwitch(ok) { $("#switchBack").hidden = true; if (ok && switchTo) saveSetting({ provider: switchTo }); switchTo = ""; }
+$("#switchBack").addEventListener("click", (e) => { const b = e.target.closest("[data-sw]"); if (b) endSwitch(b.dataset.sw === "yes"); else if (e.target.id === "switchBack") endSwitch(false); });
+document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !$("#switchBack").hidden) { e.preventDefault(); e.stopImmediatePropagation(); endSwitch(false); } }, true);
 
 function openSettings(open = true, section) {
   if (section) setSection = section;
