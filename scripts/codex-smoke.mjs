@@ -34,9 +34,11 @@ const model = http.createServer((q, r) => {
     const pending = !input.slice(input.findLastIndex((x) => x.role === "user")).some((x) => String(x.type).endsWith("_output")); // tool not run yet
     const say = (text) => ({ type: "message", id: `m${n}`, role: "assistant", status: "completed", content: [{ type: "output_text", text, annotations: [] }] });
     const js = (input) => ({ type: "custom_tool_call", id: `c${n}`, call_id: `call${n}`, name: "exec", input, status: "completed" });
+    const cell = (JSON.stringify(input.at(-1) || "").match(/Script running with cell ID (\w+)/) || [])[1];
     let item = say("All done.");
     if (user.includes("You label a work conversation")) { light.push([j.model, b.length]); item = say("🐠|Fish counter|Testing"); }
     else if (user.includes("You keep track of the weekly TASKS")) { light.push([j.model, b.length]); item = say('{"tache_id":null,"nouvelle_tache":{"titre":"Fish app","emoji":"🐠"},"livrable":"fish counter","terminee":false,"elements":[{"type":"dev","quoi":"fish counter","nb":1,"taille":"M","nouveau":true}],"statut":"Counter ready to test"}'); }
+    else if (cell) item = { type: "function_call", id: `f${n}`, call_id: `call${n}`, name: "wait", arguments: JSON.stringify({ cell_id: cell }) }; // slow first sandbox start: wait, like a real model
     else if (user.includes("SLOW")) await wait(4000);
     else if (user.includes("PATCH") && pending) item = js('text(await tools.apply_patch("*** Begin Patch\\n*** Add File: fish.js\\n+const a = 1;\\n+const b = 2;\\n*** End Patch\\n"))');
     else if (user.includes("ASK") && pending) item = js('text(JSON.stringify(await tools.exec_command({cmd:"echo fish", sandbox_permissions:"require_escalated", justification:"test"})))');
