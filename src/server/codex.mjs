@@ -105,16 +105,17 @@ function hookHashes(bin, toml, scratch, env) {
 const NOTE = "# Written by Shoal (hooks and folder trust of the conversations it starts). Safe to delete.";
 let ownBlock = ""; // hooks + their approval, computed once per launch
 export async function prepareProfile({ bin, python, pyArgs, script, scratch, env }) {
-  ownBlock = "";
+  let block = "";
   if (python) {
     const toml = hooksToml(python, pyArgs || [], script);
     const hashes = await hookHashes(bin, toml, scratch, env);
     if (hashes.length === Object.keys(EVENTS).length) {
       const home = codexHome(), files = new Set([path.join(home, PROFILE_FILE)]);
-      try { fs.mkdirSync(home, { recursive: true }); files.add(path.join(fs.realpathSync(home), PROFILE_FILE)); } catch {}
-      ownBlock = toml + "\n" + [...files].flatMap((f) => hashes.map((h) => `[hooks.state.${tstr(f + h.suffix)}]\ntrusted_hash = ${tstr(h.hash)}\n`)).join("\n");
+      try { fs.mkdirSync(home, { recursive: true }); files.add(path.join(fs.realpathSync.native(home), PROFILE_FILE)); } catch {} // native: also expands Windows short names (RUNNER~1)
+      block = toml + "\n" + [...files].flatMap((f) => hashes.map((h) => `[hooks.state.${tstr(f + h.suffix)}]\ntrusted_hash = ${tstr(h.hash)}\n`)).join("\n");
     }
   }
+  ownBlock = block; // only now: a conversation opened during a new check keeps the previous hooks
   writeProfile();
   return !!ownBlock;
 }
