@@ -363,6 +363,7 @@ function applyAutoTag(s, tag) {
 function onHook(s, event, data) {
   s.lastActivity = Date.now();
   if (data.transcript_path) s.transcript = data.transcript_path;
+  clearTimeout(s.permTimer); // answered in the meantime
   if (s.provider === "codex") {
     if (data.model) s.model = codex.modelName(data.model);
     // Codex tells about a new conversation (/new, /fork) by its id: the resumed one is over
@@ -414,9 +415,14 @@ function onHook(s, event, data) {
     remember(s);
     broadcast({ t: "alert", id: s.id, kind: "done" });
   } else if (event === "permission") { // Codex: the request comes with its details
-    s.state = "waiting"; s.unread = true; s.waitKind = "permission";
-    s.permission = { tool: data.tool_name || "", detail: data.detail || "", message: "" };
-    broadcast({ t: "alert", id: s.id, kind: "waiting" });
+    // sent just before Codex displays its question: an answer given at once would be lost, so it is announced a moment later
+    const permission = { tool: data.tool_name || "", detail: data.detail || "", message: "" };
+    s.permTimer = setTimeout(() => {
+      if (!sessions.has(s.id) || s.state !== "working") return;
+      Object.assign(s, { state: "waiting", unread: true, waitKind: "permission", permission });
+      broadcast({ t: "alert", id: s.id, kind: "waiting" }); broadcastState();
+    }, 800);
+    return;
   } else if (event === "interrupt") { // Codex: stopped with Escape (no "stop" event then)
     s.state = "idle"; s.unread = false; s.waitKind = ""; s.permission = null;
     if (s.lastPromptAt) s.dWork += Date.now() - s.lastPromptAt;

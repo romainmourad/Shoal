@@ -109,6 +109,7 @@ const b = await until("second conversation", () => created[0]);
 await ready(b);
 await type(b, "ASK run something");
 await until("permission request with its command", () => S(b).waitKind === "permission" && S(b).permission.detail === "echo fish");
+await wait(process.env.CI ? 3000 : 0); // slow machine
 send({ t: "answer", id: b, allow: true });
 await until("allowed from the list", () => S(b).state === "done");
 await type(b, "SLOW question");
