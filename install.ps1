@@ -2,7 +2,7 @@
 #   irm https://raw.githubusercontent.com/romainmourad/Shoal/main/install.ps1 | iex
 # Downloads the latest release from GitHub, quits Shoal if it is running, replaces the app
 # and opens it again. Conversations, history and settings live in %APPDATA%\Shoal and are kept.
-# The swap runs in a separate window, so the command also works from a terminal inside Shoal.
+# The swap runs in a separate, independent window, so the command also works from a terminal or a Claude Code session inside Shoal.
 $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"   # Invoke-WebRequest is very slow with the progress bar on PowerShell 5
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
@@ -87,4 +87,13 @@ try {
 $script = Join-Path $Tmp "finish.ps1"
 Set-Content -Path $script -Value $finish -Encoding UTF8
 Say "Finishing in a separate window (Shoal will close and reopen)..."
-Start-Process powershell.exe -ArgumentList @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "`"$script`"", "-New", "`"$New`"", "-AppDir", "`"$AppDir`"", "-Tmp", "`"$Tmp`"", "-Version", $Version, "-Fresh", $(if ($fresh) { "1" } else { "0" }))
+$cmd = '"{0}" -NoProfile -ExecutionPolicy Bypass -File "{1}" -New "{2}" -AppDir "{3}" -Tmp "{4}" -Version {5} -Fresh {6}' -f `
+  (Join-Path $env:SystemRoot "System32\WindowsPowerShell\v1.0\powershell.exe"), $script, $New, $AppDir, $Tmp, $Version, $(if ($fresh) { "1" } else { "0" })
+# Windows itself (WMI) starts that window, so it is not a child of this terminal: Claude Code and Shoal
+# end everything they started when they close, which would stop the update halfway.
+$started = $false
+try { $started = (Invoke-CimMethod Win32_Process -MethodName Create -Arguments @{ CommandLine = $cmd; CurrentDirectory = $env:SystemRoot }).ReturnValue -eq 0 } catch {}
+if (-not $started) {
+  if ($running.Count) { Say "If Shoal closes without reopening, run this command again from a PowerShell window outside Shoal." }
+  Start-Process powershell.exe -ArgumentList $cmd.Substring($cmd.IndexOf('" ') + 2)
+}
