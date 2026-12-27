@@ -272,7 +272,13 @@ function createSession(cwd, resume, model, { remember = true } = {}) {
     }
     broadcast({ t: "out", id, data: d });
   });
-  term.onExit(() => { sessions.delete(id); broadcastState(); });
+  term.onExit(() => {
+    sessions.delete(id);
+    // not closed from Shoal: maybe the computer is shutting down and this terminal was stopped before the server.
+    // It stays in the list of conversations to reopen for a moment (see saveOpen)
+    if (!s.closed && !stopping) { ended.add(s); setTimeout(() => { ended.delete(s); saveOpen(); }, 20000).unref(); }
+    broadcastState();
+  });
   if (remember) { recents = [cwd, ...recents.filter((r) => r !== cwd)].slice(0, 6); writeJSON("recents.json", recents); }
   broadcastState();
   return s;
@@ -283,6 +289,7 @@ const killPty = (s, sig) => { try { WIN ? s.pty.kill() : s.pty.kill(sig); } catc
 function closeSession(id) {
   const s = sessions.get(id);
   if (!s) return;
+  s.closed = true; saveOpen(); // closed on purpose: not reopened at the next start
   flushJudge(s, { closing: true }); // the last exchanges are still evaluated after the conversation is closed
   killPty(s, "SIGHUP");
   setTimeout(() => { if (sessions.has(id)) { killPty(s, "SIGKILL"); sessions.delete(id); broadcastState(); } }, 1500);
@@ -902,6 +909,7 @@ function broadcastState() {
   if (pendingBroadcast) return;
   pendingBroadcast = setTimeout(() => {
     pendingBroadcast = null;
+    saveOpen();
     const cur = stateParts(), diff = {};
     for (const k in cur) if (cur[k] !== lastParts[k]) diff[k] = cur[k];
     lastParts = cur;
@@ -1056,11 +1064,23 @@ wss.on("connection", (ws) => {
   });
 });
 
-// ---------- stopping: open conversations are noted so the next start resumes them
+// ---------- open conversations are noted so the next start resumes them. The list is kept up to date all the time,
+// not only when quitting: when the computer shuts down (or crashes), the server is killed without notice
+const ended = new Set(); // terminals that stopped by themselves a moment ago
+let restored = false;    // the previous list is not replaced before it has been reopened
+let stopping = false;
 function saveOpen() {
-  const open = [...sessions.values()].sort((a, b) => a.num - b.num)
+  if (!restored || stopping || !counter) return; // no conversation yet (nothing can run): the previous list is kept
+  const open = [...sessions.values(), ...ended].filter((s) => !s.closed).sort((a, b) => a.num - b.num)
     .map((s) => ({ sid: s.historySid || s.claudeSession, provider: s.provider, cwd: s.cwd, emoji: s.emoji, title: s.title, tag: s.tag })).filter((r) => UUID.test(r.sid || ""));
-  if (open.length) writeJSON("reopen.json", open);
+  const json = JSON.stringify(open, null, 1);
+  if (written.get("reopen.json") === json) return;
+  const file = path.join(DATA, "reopen.json"), tmp = file + ".tmp";
+  try { // written aside, then renamed: a power cut never leaves half a list
+    fs.writeFileSync(tmp, json, { mode: 0o600, flush: true });
+    fs.renameSync(tmp, file);
+    written.set("reopen.json", json);
+  } catch (e) { console.error(`Shoal: open conversations not saved (${e.code || e.message})`); } // tried again at the next change
 }
 // a conversation closed before its first message was never saved by its CLI: resuming it would fail
 function wasSaved({ sid, provider }) {
@@ -1070,7 +1090,7 @@ function wasSaved({ sid, provider }) {
   } catch { return false; }
 }
 function shutdown() {
-  try { saveOpen(); } catch {}
+  saveOpen(); stopping = true;
   for (const s of sessions.values()) killPty(s, "SIGHUP");
   setTimeout(() => process.exit(0), 300);
 }
@@ -1096,11 +1116,10 @@ server.listen(PORT, HOST, async () => {
   checkUpdate(); setInterval(checkUpdate, 12 * 3600_000).unref();
   // restart: reopen the conversations that were open (see saveOpen)
   const reopen = (readJSON("reopen.json", []) || []).filter((r) => UUID.test(r.sid || ""));
-  try { fs.unlinkSync(path.join(DATA, "reopen.json")); } catch {}
   if (settings.provider === "codex" || reopen.some((r) => r.provider === "codex")) await env.codexReady;
   importHistory();
   const usable = reopen.filter((r) => canRun(r.provider || "claude"));
-  if (usable.length) { for (const r of usable) createSession(r.cwd, wasSaved(r) ? r : { provider: r.provider, tag: r.tag }); return; }
-  if (!canRun(settings.provider)) return; // nothing can run yet: the UI explains what to install
-  createSession(process.env.SHOAL_CWD);
+  if (usable.length) for (const r of usable) createSession(r.cwd, wasSaved(r) ? r : { provider: r.provider, tag: r.tag });
+  else if (canRun(settings.provider)) createSession(process.env.SHOAL_CWD); // otherwise nothing can run yet: the UI explains what to install
+  restored = true; saveOpen();
 });

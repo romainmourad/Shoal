@@ -148,7 +148,7 @@ The Windows version is built and smoke-tested automatically on a Windows machine
 - **Rename** a conversation: double-click its title. **Close** it: hover its card and click ×.
 - **Tag** a conversation: hover its card and click the tag icon. Create tags in **Settings → Tags**; the chips above the list filter both open conversations and History.
 - **Images**: paste a screenshot (⌘V) or drop an image on the terminal; it is attached to the prompt like in Claude Code.
-- **Closing the window** keeps your conversations running. **⌘Q** stops them; they are resumed the next time you open Shoal. You can choose to keep them running after quitting in Settings.
+- **Closing the window** keeps your conversations running. **⌘Q** stops them; they are resumed the next time you open Shoal, also after the computer was shut down or restarted. You can choose to keep them running after quitting in Settings.
 
 <a id="ai"></a>
 ## Choose your AI
